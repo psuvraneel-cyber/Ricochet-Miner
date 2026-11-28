@@ -37,6 +37,7 @@ export class HUDController {
   private aimModeBtn: HTMLButtonElement;
   private aimModeLblEl: HTMLElement;
   private muteBtn: HTMLButtonElement;
+  private lastMuted: boolean | null = null;
   private speedBtn: HTMLButtonElement;
   private recallBtn: HTMLButtonElement;
   private overdriveBtn: HTMLButtonElement;
@@ -351,7 +352,11 @@ export class HUDController {
     this.coinsEl.textContent = formatCompact(params.coins);
     this.depthEl.textContent = formatMeters(params.depthMeters);
     this.biomeEl.textContent = params.biomeName;
-    this.muteBtn.innerHTML = svgIcon(params.muted ? 'soundOff' : 'soundOn');
+    if (this.lastMuted !== params.muted) {
+      this.lastMuted = params.muted;
+      this.muteBtn.innerHTML = svgIcon(params.muted ? 'soundOff' : 'soundOn');
+      this.muteBtn.setAttribute('aria-pressed', params.muted ? 'true' : 'false');
+    }
 
     const bPill = this.topEl.querySelector('[data-hud="bounces-pill"]') as HTMLElement | null;
     if (bPill) {

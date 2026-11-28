@@ -48,6 +48,10 @@ export class YandexGamesAdapter implements IPortalAdapter {
     }
   }
 
+  async hasAdblock(): Promise<boolean> {
+    return !this.ysdk;
+  }
+
   loadingStart(): void {}
 
   loadingStop(): void {

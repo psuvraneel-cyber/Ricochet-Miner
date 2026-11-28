@@ -113,6 +113,9 @@ export function injectGameStyles(): void {
       white-space: nowrap;
       transition: filter 0.1s ease, box-shadow 0.06s ease;
     }
+    .rm-btn svg, .rm-btn img {
+      pointer-events: none;
+    }
     .rm-btn:hover:not(:disabled) {
       filter: brightness(1.07);
     }

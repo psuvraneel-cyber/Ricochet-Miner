@@ -15,17 +15,27 @@ export class PokiAdapter implements IPortalAdapter {
   readonly name = 'poki';
   readonly supportsBanners = false; // Poki prohibits banner ads
   readonly hideFullscreenButton = false;
+  private adBlocked = false;
 
   private get sdk(): PokiSDKGlobal | undefined {
     return (window as unknown as { PokiSDK?: PokiSDKGlobal }).PokiSDK;
   }
 
   async init(): Promise<void> {
-    try {
-      await this.sdk?.init?.();
-    } catch {
-      // AdBlock fallback: game must still run cleanly
+    if (!this.sdk?.init) {
+      this.adBlocked = true;
+      return;
     }
+    try {
+      await this.sdk.init();
+    } catch {
+      // AdBlock fallback: game must still run cleanly without dead ad buttons
+      this.adBlocked = true;
+    }
+  }
+
+  async hasAdblock(): Promise<boolean> {
+    return this.adBlocked;
   }
 
   loadingStart(): void {}
