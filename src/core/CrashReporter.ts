@@ -81,9 +81,15 @@ export function showFatalRetryScreen(): void {
   const el = document.createElement('div');
   el.style.cssText =
     'position:fixed;inset:0;z-index:100000;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:#090d16;color:#f8fafc;font:700 16px system-ui,sans-serif;text-align:center;padding:24px;';
-  el.innerHTML = `<div>Something went wrong while loading.</div><button style="pointer-events:auto;font:800 16px system-ui,sans-serif;padding:12px 22px;border-radius:12px;border:3px solid #1a1310;background:#22c55e;color:#fff;">Tap to retry</button>`;
-  el.querySelector('button')?.addEventListener('click', () => {
+  const msg = document.createElement('div');
+  msg.textContent = 'Something went wrong while loading.';
+  const btn = document.createElement('button');
+  btn.textContent = 'Tap to retry';
+  btn.style.cssText =
+    'pointer-events:auto;font:800 16px system-ui,sans-serif;padding:12px 22px;border-radius:12px;border:3px solid #1a1310;background:#22c55e;color:#fff;';
+  btn.addEventListener('click', () => {
     window.location.reload();
   });
+  el.append(msg, btn);
   document.body.appendChild(el);
 }

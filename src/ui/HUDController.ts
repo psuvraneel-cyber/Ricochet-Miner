@@ -52,6 +52,7 @@ export class HUDController {
   private elevatorBtn: HTMLButtonElement;
   private toastEl: HTMLElement;
   private slamPromptEl: HTMLDivElement;
+  private slamTextEl: HTMLDivElement;
   private touchInput = false;
   private toastTimer: number | null = null;
   private arcadeConsole: HTMLElement;
@@ -173,14 +174,14 @@ export class HUDController {
         <img src="${UI_ICONS.skillMagpulse}" class="rm-skill-ico" alt="" />
         <span class="rm-skill-col">
           <span data-lbl="magpulse">${i18n.t('skill_magpulse')}</span>
-          <span class="rm-skill-sub" data-hud="magpulse-lbl">${i18n.t('ready_short')}</span>
+          <span class="rm-skill-sub" data-hud="magpulse-lbl">[SPACE]</span>
         </span>
       </button>
       <button class="rm-btn rm-skill-btn rm-skill-overclock" data-interactive="true" data-hud="overclock">
         <img src="${UI_ICONS.skillOverclock}" class="rm-skill-ico" alt="" />
         <span class="rm-skill-col">
           <span data-lbl="overclock">${i18n.t('skill_overclock')}</span>
-          <span class="rm-skill-sub" data-hud="overclock-lbl">${i18n.t('ready_short')}</span>
+          <span class="rm-skill-sub" data-hud="overclock-lbl">READY [E]</span>
         </span>
       </button>
       <button class="rm-btn" data-interactive="true" data-hud="speed">${svgIcon('fastForward')} <span data-lbl="speed">${i18n.t('fast_forward')}</span></button>
@@ -203,7 +204,11 @@ export class HUDController {
     this.slamPromptEl = document.createElement('div');
     this.slamPromptEl.className = 'rm-slam-prompt';
     this.slamPromptEl.style.display = 'none';
-    this.slamPromptEl.innerHTML = `<div class="rm-slam-ring"></div><div class="rm-pill rm-slam-text"></div>`;
+    const slamRing = document.createElement('div');
+    slamRing.className = 'rm-slam-ring';
+    this.slamTextEl = document.createElement('div');
+    this.slamTextEl.className = 'rm-pill rm-slam-text';
+    this.slamPromptEl.append(slamRing, this.slamTextEl);
     this.root.appendChild(this.slamPromptEl);
 
     // Right-Flank Arcade Console (Desktop) / Compact Bottom Dock (Mobile)
@@ -456,8 +461,7 @@ export class HUDController {
       return;
     }
     const text = i18n.t(this.touchInput ? 'tap_to_slam' : 'press_to_slam');
-    const textEl = this.slamPromptEl.querySelector('.rm-slam-text') as HTMLElement;
-    if (textEl.textContent !== text) textEl.textContent = text;
+    if (this.slamTextEl.textContent !== text) this.slamTextEl.textContent = text;
     this.slamPromptEl.style.display = 'block';
     this.slamPromptEl.style.left = `${Math.round(screenX)}px`;
     this.slamPromptEl.style.top = `${Math.round(screenY)}px`;
