@@ -275,6 +275,28 @@ export function injectGameStyles(): void {
       padding: 4px 10px;
       text-align: center;
     }
+    .rm-frenzy {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      z-index: 11;
+      box-shadow: inset 0 0 46px 10px rgba(249, 115, 22, 0.75);
+      animation: rmFrenzyPulse 0.5s ease-in-out infinite alternate;
+    }
+    .rm-frenzy-pill {
+      position: absolute;
+      left: 50%;
+      top: calc(var(--rm-top-offset, 0px) + 10px);
+      transform: translateX(-50%);
+      border-color: #f97316;
+      color: #fed7aa;
+      font-weight: 900;
+      white-space: nowrap;
+    }
+    @keyframes rmFrenzyPulse {
+      from { box-shadow: inset 0 0 34px 6px rgba(249, 115, 22, 0.55); }
+      to { box-shadow: inset 0 0 64px 16px rgba(253, 224, 71, 0.85); }
+    }
     .rm-quick-pop {
       animation: rmQuickPop 0.28s ease-out;
     }

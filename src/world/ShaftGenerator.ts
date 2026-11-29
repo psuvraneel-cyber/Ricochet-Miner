@@ -202,8 +202,10 @@ export class ShaftGenerator {
     for (let col = 0; col < PHYSICS_CONFIG.GRID_COLS; col++) {
       const coreIdx = coreCols.indexOf(col);
       if (coreIdx !== -1) {
-        const hp =
-          savedHps && typeof savedHps[coreIdx] === 'number' ? Math.min(savedHps[coreIdx], fullCoreHp) : fullCoreHp;
+        // -1 is ProgressionSystem's "never hit" sentinel: such a core is untouched (full HP),
+        // not destroyed (previously it spawned as indestructible armor, deleting the core).
+        const saved = savedHps?.[coreIdx];
+        const hp = typeof saved === 'number' && saved >= 0 ? Math.min(saved, fullCoreHp) : fullCoreHp;
         if (hp > 0) {
           const core = this.createBlock('boss_core', col, row, depthMeters, biomeIndex);
           core.hp = hp;
