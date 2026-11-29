@@ -3,6 +3,7 @@ import { AD_CONFIG } from './config/adConfig';
 import {
   ASCENSION_CONFIG,
   BIOMES,
+  GOBLIN_CONFIG,
   PHYSICS_CONFIG,
   RETENTION_CONFIG,
   SKILL_CONFIG,
@@ -13,6 +14,7 @@ import {
 } from './config/gameConfig';
 import { getDefaultAimMode, type AimMode } from './core/aimDefaults';
 import { installCrashReporter, recordCrash, showFatalRetryScreen } from './core/CrashReporter';
+import { volleyFanAngle } from './core/volley';
 import { TabCoordinator } from './core/TabCoordinator';
 import { GameLoop } from './core/GameLoop';
 import { InputManager, type AimFeedback } from './core/InputManager';
@@ -36,6 +38,7 @@ import {
 } from './sdk/SaveManager';
 import type { ChunkSpriteKey } from './rendering/SpriteAtlas';
 import { ArtifactSystem } from './systems/ArtifactSystem';
+import { HitChain } from './systems/HitChain';
 import { bossGateDestroyedFraction, computeNextGoal } from './systems/NextGoal';
 import { pickCoreUpgrades, pickQuickUpgrades } from './systems/QuickUpgrades';
 import { QuickUpgradeBar } from './ui/QuickUpgradeBar';
@@ -88,6 +91,20 @@ const FRENZY_HIT_WINDOW_S = 3;
 const FRENZY_TNT_WINDOW_S = 2;
 const FRENZY_BASE_HITS = 12;
 const FRENZY_HITS_PER_BLADE = 4;
+// Shot-1 cinematic (first TNT of the very first run)
+const SHOT1_SLOWMO_S = 0.9;
+const SHOT1_SLOWMO_SCALE = 0.3;
+const SHOT1_ZOOM = 0.09;
+const SHOT1_COIN_SHOWER = 26;
+// On-screen hit chain counter
+const CHAIN_WINDOW_S = 1.2;
+const CHAIN_SHOW_MIN = 5;
+const CHAIN_TICK_EVERY = 5;
+// Visible power: powered-blade sparks (volley fan-out lives in core/volley.ts)
+const SPARK_INTERVAL_S = 0.07;
+const SPARK_MIN_POWER = 0.5;
+const SPARK_MAX_ORBS = 8;
+const GOBLIN_SPAWN_RETRY_S = 0.25;
 const FIRST_RUN_AIM_ASSIST_DEG = 15;
 const FIRST_RUN_PAYOUT_FLOOR = 40;
 const RUN_AUTOSAVE_INTERVAL_S = 10;
@@ -114,6 +131,18 @@ class RicochetMinerApp {
   private frenzyEl!: HTMLDivElement;
   private frenzyPillEl!: HTMLDivElement;
   private frenzyPillText = '';
+  private cinematicTimerS = 0;
+  private shot1Done = false;
+  private shot1CascadeStep = 0;
+  private hitChain = new HitChain(CHAIN_WINDOW_S, CHAIN_TICK_EVERY);
+  private chainPulse = 0;
+  private chainEl!: HTMLDivElement;
+  private chainText = '';
+  private chainStyleKey = '';
+  private sparkTimerS = 0;
+  private goblinSpawnAtS = -1;
+  private goblinNextTryS = 0;
+  private goblinSpawned = false;
   private quickDock!: QuickUpgradeBar;
   private quickDockKey = '';
   private goldRushArmed = false;
@@ -404,6 +433,11 @@ class RicochetMinerApp {
     this.viewport.onResize((layout) => {
       this.ftue.updateLayout(layout);
     });
+
+    this.chainEl = document.createElement('div');
+    this.chainEl.className = 'rm-chain';
+    this.chainEl.style.display = 'none';
+    this.uiRoot.appendChild(this.chainEl);
 
     this.frenzyEl = document.createElement('div');
     this.frenzyEl.className = 'rm-frenzy';
@@ -715,6 +749,7 @@ class RicochetMinerApp {
         if (block.kind !== 'boss_armor') {
           this.lastProgressRunS = this.runElapsedS;
           this.registerFrenzyHit();
+          this.registerChainHit(block.id);
         }
         const cx = block.x + block.width * 0.5;
         const cy = block.y + block.height * 0.5;
@@ -750,7 +785,15 @@ class RicochetMinerApp {
         const cx = block.x + block.width * 0.5;
         const cy = block.y + block.height * 0.5;
         this.lastProgressRunS = this.runElapsedS;
+        this.registerChainHit(block.id);
         const payout = coins * this.getPayoutMultiplier();
+        const isGoblin = block.kind === 'goblin';
+        if (isGoblin) this.onGoblinCaught(block, payout);
+        if (this.cinematicTimerS > 0) {
+          // Shot-1 cascade: every break during the slow-mo climbs the scale
+          this.shot1CascadeStep++;
+          this.audio.playChainTick(this.shot1CascadeStep, cx);
+        }
         this.runCoins += payout;
         this.runBlocksSmashed += 1;
         this.save.coins += payout;
@@ -811,13 +854,14 @@ class RicochetMinerApp {
           this.openPerkDraft('vault');
         }
 
-        if (payout > 0) {
+        if (payout > 0 && !isGoblin) {
           this.audio.playCoin(cx);
           this.floatingText.spawn(cx, cy, `+${formatCompact(payout)}`, this.frenzyTimerS > 0 ? '#fb923c' : '#fbbf24', 1);
           this.spawnCoinDrop(cx, cy, payout);
         }
       },
       onTntExplode: (x, y, radius) => {
+        this.maybeTriggerShot1Moment(x, y);
         this.registerFrenzyTnt();
         this.audio.playExplosion(x);
         if (this.runTntCount >= 2) {
@@ -909,6 +953,7 @@ class RicochetMinerApp {
         this.particles.emitBurst(to.x + 28, to.y + 28, 10, '#f43f5e', 60, 180, 4, 0.35);
         this.floatingText.spawn(to.x + 28, to.y, '+2 WARP!', '#a3e635', 1.15);
       },
+      onGoblinEscaped: (goblin) => this.onGoblinEscaped(goblin),
       onBossCoreDamaged: (biomeIndex, coreIndex, hpLeft) => {
         this.lastProgressRunS = this.runElapsedS;
         this.progression.recordBossCoreDamage(this.save, biomeIndex, coreIndex, hpLeft);
@@ -996,6 +1041,195 @@ class RicochetMinerApp {
     const sx = layout.shaftX + lead.x * layout.scale;
     const sy = layout.topOffsetPx + (lead.y - this.cameraY) * layout.scale;
     this.hud.updateSlamPrompt(true, sx, Math.min(layout.cssHeight - 120, Math.max(layout.topOffsetPx + 40, sy)));
+  }
+
+  /** 0..1 visual blade power from the Drill Damage level (Lv1 = 0, Lv20+ = 1). */
+  private getBladePower(): number {
+    return Math.max(0, Math.min(1, (this.save.upgrades.damage - 1) / 19));
+  }
+
+  /** Powered-up blades shed sparks as they fly. */
+  private emitPowerSparks(simDt: number): void {
+    const power = this.getBladePower();
+    if (power < SPARK_MIN_POWER) return;
+    this.sparkTimerS += simDt;
+    if (this.sparkTimerS < SPARK_INTERVAL_S) return;
+    this.sparkTimerS = 0;
+    const color = this.skins.getEquippedSkin(this.save).trailColor;
+    const perOrb = power >= 0.85 ? 2 : 1;
+    let n = 0;
+    for (const o of this.orbs) {
+      if (!o.alive) continue;
+      if (n++ >= SPARK_MAX_ORBS) break;
+      this.particles.emitSparks(o.x, o.y, perOrb, color);
+    }
+  }
+
+  /** Counts consecutive hits (<=1.2s apart); each block counts once per physics tick across hit/destroy events. */
+  private registerChainHit(blockId: number): void {
+    const milestone = this.hitChain.register(blockId, this.timeS, this.runElapsedS);
+    this.chainPulse = 1;
+    if (milestone && this.hitChain.count >= CHAIN_SHOW_MIN) {
+      this.audio.playChainTick(this.hitChain.count / CHAIN_TICK_EVERY - 1);
+    }
+  }
+
+  private updateChainCounter(rawDt: number): void {
+    const active = this.stateMachine.state === 'RUNNING' && this.hitChain.isActive(this.runElapsedS, CHAIN_SHOW_MIN);
+    if (!active) {
+      if (this.chainEl.style.display !== 'none') this.chainEl.style.display = 'none';
+      return;
+    }
+    if (this.chainEl.style.display === 'none') this.chainEl.style.display = 'block';
+    const text = i18n.t('chain_fmt').replace('{n}', String(this.hitChain.count));
+    if (text !== this.chainText) {
+      this.chainText = text;
+      this.chainEl.textContent = text;
+    }
+    const color =
+      this.hitChain.count >= 50 ? '#e879f9' : this.hitChain.count >= 25 ? '#f43f5e' : this.hitChain.count >= 10 ? '#fb923c' : '#fde047';
+    const fontPx = Math.round(20 + Math.min(20, this.hitChain.count * 0.35));
+    const styleKey = `${color}|${fontPx}`;
+    if (styleKey !== this.chainStyleKey) {
+      this.chainStyleKey = styleKey;
+      this.chainEl.style.color = color;
+      this.chainEl.style.fontSize = `${fontPx}px`;
+    }
+    this.chainPulse = Math.max(0, this.chainPulse - rawDt * 6);
+    this.chainEl.style.transform = `translateX(-50%) scale(${(1 + 0.22 * this.chainPulse).toFixed(3)})`;
+  }
+
+  /** The very first TNT of the very first run becomes a cinematic moment. */
+  private maybeTriggerShot1Moment(x: number, y: number): void {
+    if (this.shot1Done || this.save.runsCompleted !== 0 || this.stateMachine.state !== 'RUNNING') return;
+    this.shot1Done = true;
+    this.cinematicTimerS = SHOT1_SLOWMO_S;
+    this.shot1CascadeStep = 0;
+    this.juice.triggerZoomPunch(SHOT1_ZOOM);
+    this.juice.triggerVignette(0.45);
+    this.juice.triggerShake(9);
+    this.audio.duck(900, 0.5);
+    this.floatingText.spawn(x, y - 40, i18n.t('chain_reaction'), '#fb923c', 1.7);
+    this.spawnCoinShower(x, y, SHOT1_COIN_SHOWER);
+  }
+
+  /** Purely visual coin fountain that streams into the coin counter (payout is credited elsewhere). */
+  private spawnCoinShower(x: number, y: number, count: number): void {
+    for (let i = 0; i < count; i++) {
+      const slot = this.coins[this.coinCursor];
+      this.coinCursor = (this.coinCursor + 1) % COIN_POOL_SIZE;
+      const a = -Math.PI / 2 + (Math.random() - 0.5) * Math.PI * 1.1;
+      const sp = 260 + Math.random() * 260;
+      slot.x = x;
+      slot.y = y;
+      slot.vx = Math.cos(a) * sp;
+      slot.vy = Math.sin(a) * sp;
+      slot.value = 0;
+      slot.life = 0.75 + Math.random() * 0.35;
+      slot.magnetized = true;
+      slot.alive = true;
+    }
+  }
+
+  /** Spawns at most one Treasure Goblin per eligible run in an empty row segment on screen. */
+  private updateGoblinSpawn(): void {
+    if (this.goblinSpawned || this.goblinSpawnAtS < 0) return;
+    const t = this.runElapsedS;
+    if (t < this.goblinSpawnAtS || t < this.goblinNextTryS) return;
+    if (t > GOBLIN_CONFIG.SPAWN_DEADLINE_S) {
+      this.goblinSpawnAtS = -1;
+      return;
+    }
+    this.goblinNextTryS = t + GOBLIN_SPAWN_RETRY_S;
+    const slot = this.findGoblinSlot();
+    if (!slot) return;
+    this.goblinSpawned = true;
+    const goblin = this.generator.createGoblin(
+      slot.col,
+      slot.row,
+      slot.start,
+      slot.end,
+      GOBLIN_CONFIG.LIFETIME_S,
+      GOBLIN_CONFIG.PATROL_SPEED,
+      GOBLIN_CONFIG.RADIUS
+    );
+    this.entities.push(goblin);
+    const cx = goblin.x + goblin.width * 0.5;
+    const cy = goblin.y + goblin.height * 0.5;
+    this.floatingText.spawn(cx, cy - 34, i18n.t('goblin_spawn'), '#fde047', 1.35);
+    this.particles.emitBurst(cx, cy, 14, '#fde047', 60, 200, 4, 0.4);
+    this.audio.playPickup('magnet', cx);
+  }
+
+  private findGoblinSlot(): { row: number; col: number; start: number; end: number } | null {
+    const layout = this.viewport.getLayout();
+    const viewH = layout.cssHeight / layout.scale;
+    const ts = PHYSICS_CONFIG.TILE_SIZE;
+    const cols = PHYSICS_CONFIG.GRID_COLS;
+    const rowFrom = Math.max(4, Math.floor((this.cameraY + viewH * 0.35) / ts));
+    // Stay inside rows the generator has already built (it generates to cameraY + 1200)
+    const rowTo = Math.min(Math.floor((this.cameraY + viewH * 0.8) / ts), Math.floor((this.cameraY + 1200) / ts) - 1);
+    if (rowTo < rowFrom) return null;
+    const occupied = new Map<number, boolean[]>();
+    const blockedRows = new Set<number>();
+    for (const e of this.entities) {
+      if (!e.alive || e.row < rowFrom || e.row > rowTo) continue;
+      if (e.kind === 'boss_core' || e.kind === 'boss_armor') blockedRows.add(e.row);
+      let occ = occupied.get(e.row);
+      if (!occ) {
+        occ = new Array<boolean>(cols).fill(false);
+        occupied.set(e.row, occ);
+      }
+      for (let c = e.col; c < e.col + Math.max(1, e.colSpan); c++) if (c >= 0 && c < cols) occ[c] = true;
+    }
+    const candidates: Array<{ row: number; start: number; end: number }> = [];
+    for (let row = rowFrom; row <= rowTo; row++) {
+      if (blockedRows.has(row)) continue;
+      const occ = occupied.get(row) ?? new Array<boolean>(cols).fill(false);
+      let c = 0;
+      while (c < cols) {
+        if (occ[c]) {
+          c++;
+          continue;
+        }
+        const start = c;
+        while (c < cols && !occ[c]) c++;
+        const end = c - 1;
+        if (end - start + 1 >= GOBLIN_CONFIG.MIN_FREE_CELLS) candidates.push({ row, start, end });
+      }
+    }
+    // Never spawn right on top of a blade (instant, unearned catch)
+    const safe = candidates.filter(({ row, start, end }) => {
+      const cy = row * ts + ts * 0.5;
+      return !this.orbs.some(
+        (o) => o.alive && Math.abs(o.y - cy) < 120 && o.x > start * ts - 60 && o.x < (end + 1) * ts + 60
+      );
+    });
+    if (safe.length === 0) return null;
+    const pick = safe[Math.floor(Math.random() * safe.length)];
+    const col = pick.start + Math.floor(Math.random() * (pick.end - pick.start + 1));
+    return { row: pick.row, col, start: pick.start, end: pick.end };
+  }
+
+  private onGoblinCaught(goblin: BlockEntity, payout: number): void {
+    const cx = goblin.x + goblin.width * 0.5;
+    const cy = goblin.y + goblin.height * 0.5;
+    this.audio.playJackpot(cx);
+    this.juice.triggerShake(7);
+    this.juice.triggerHitStop(0.05);
+    this.juice.triggerZoomPunch(0.04);
+    this.floatingText.spawn(cx, cy - 26, `${i18n.t('goblin_jackpot')} +${formatCompact(payout)}`, '#fde047', 1.5);
+    this.spawnCoinShower(cx, cy, 18);
+    this.particles.emitBurst(cx, cy, 24, '#fde047', 80, 320, 5, 0.6);
+    PlatformSDK.happytime();
+  }
+
+  private onGoblinEscaped(goblin: BlockEntity): void {
+    const cx = goblin.x + goblin.width * 0.5;
+    const cy = goblin.y + goblin.height * 0.5;
+    this.floatingText.spawn(cx, cy - 20, i18n.t('goblin_escaped'), '#cbd5e1', 1.15);
+    this.particles.emitSmokePuff(cx, cy, 8, '#94a3b8');
+    this.audio.playOrbExpired();
   }
 
   private getPayoutMultiplier(): number {
@@ -1144,7 +1378,8 @@ class RicochetMinerApp {
     }
     if (this.frenzyCooldownS > 0) return;
     this.frenzyTimerS = FRENZY_DURATION_S;
-    this.audio.playOverclockReady();
+    this.audio.playRiser();
+    this.audio.setMusicHype(true);
     this.juice.triggerShake(6);
     this.juice.triggerVignette(0.25);
     this.floatingText.spawn(PHYSICS_CONFIG.SHAFT_WIDTH * 0.5, this.cameraY + 200, `${i18n.t('frenzy_label')}!`, '#fb923c', 1.45);
@@ -1400,6 +1635,19 @@ class RicochetMinerApp {
     this.stateMachine.transition('RUNNING');
     this.loop.setSpeedMultiplier(this.userSpeedMult);
     this.lastProgressRunS = 0;
+    this.cinematicTimerS = 0;
+    this.shot1CascadeStep = 0;
+    this.hitChain.reset();
+    this.chainPulse = 0;
+    this.sparkTimerS = 0;
+    this.audio.setMusicHype(false);
+    this.goblinSpawned = false;
+    this.goblinNextTryS = 0;
+    this.goblinSpawnAtS =
+      this.save.runsCompleted >= GOBLIN_CONFIG.MIN_RUNS_COMPLETED && Math.random() < GOBLIN_CONFIG.SPAWN_CHANCE
+        ? GOBLIN_CONFIG.SPAWN_DELAY_MIN_S +
+          Math.random() * (GOBLIN_CONFIG.SPAWN_DELAY_MAX_S - GOBLIN_CONFIG.SPAWN_DELAY_MIN_S)
+        : -1;
     this.isGoldRushRun = this.goldRushArmed;
     if (this.goldRushArmed) {
       this.goldRushArmed = false;
@@ -1446,10 +1694,13 @@ class RicochetMinerApp {
     this.spawnLauncherOrb(angleRad, false);
   }
 
-  private spawnLauncherOrb(angleRad: number, isVolleyFollowup: boolean = true): void {
+  private spawnLauncherOrb(baseAngleRad: number, isVolleyFollowup: boolean = true): void {
+    let angleRad = baseAngleRad;
     if (isVolleyFollowup) {
       this.volleySpawnIndex++;
       this.audio.playLaunchVolleyOrb(this.volleySpawnIndex);
+      // Extra blades fan out alternately left/right of the aim line
+      angleRad = volleyFanAngle(baseAngleRad, this.volleySpawnIndex);
     }
     this.turretRecoil = 1;
     const baseR = this.economy.getEffectiveOrbRadius(this.save);
@@ -1538,6 +1789,10 @@ class RicochetMinerApp {
       this.victorySlowMoTimer = Math.max(0, this.victorySlowMoTimer - dt);
       simDt = dt * 0.3;
     }
+    if (this.cinematicTimerS > 0) {
+      this.cinematicTimerS = Math.max(0, this.cinematicTimerS - dt);
+      simDt = Math.min(simDt, dt * SHOT1_SLOWMO_SCALE);
+    }
 
     if (this.pendingVolleyOrbs > 0) {
       this.volleyTimerS += simDt;
@@ -1553,7 +1808,10 @@ class RicochetMinerApp {
     }
     if (this.frenzyTimerS > 0) {
       this.frenzyTimerS = Math.max(0, this.frenzyTimerS - simDt);
-      if (this.frenzyTimerS <= 0) this.frenzyCooldownS = FRENZY_COOLDOWN_S;
+      if (this.frenzyTimerS <= 0) {
+        this.frenzyCooldownS = FRENZY_COOLDOWN_S;
+        this.audio.setMusicHype(false);
+      }
     } else if (this.frenzyCooldownS > 0) {
       this.frenzyCooldownS = Math.max(0, this.frenzyCooldownS - simDt);
     }
@@ -1647,6 +1905,9 @@ class RicochetMinerApp {
       this.save.ascensionTier,
       modifiers
     );
+
+    this.emitPowerSparks(simDt);
+    this.updateGoblinSpawn();
 
     const droneStats = this.economy.getDroneStats(this.save);
     this.physics.stepCompanionDrone(
@@ -1754,6 +2015,8 @@ class RicochetMinerApp {
   }
 
   private finishRun(): void {
+    this.cinematicTimerS = 0;
+    this.audio.setMusicHype(false);
     const wasGoldRush = this.isGoldRushRun;
     this.isGoldRushRun = false;
     this.loop.setSpeedMultiplier(1);
@@ -2346,9 +2609,11 @@ class RicochetMinerApp {
     this.updateSlamCoach();
     this.updateQuickDock();
     this.updateFrenzyOverlay();
+    this.updateChainCounter(rawDt);
     this.checkDroneAnnouncement();
 
     this.renderer.render(this.viewport.getLayout(), {
+      bladePower: this.getBladePower(),
       cameraY: this.cameraY,
       baseDepthMeters: selectedBiome.startDepthM,
       launcherX: PHYSICS_CONFIG.SHAFT_WIDTH * 0.5,

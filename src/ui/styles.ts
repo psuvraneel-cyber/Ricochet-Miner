@@ -285,8 +285,8 @@ export function injectGameStyles(): void {
     }
     .rm-frenzy-pill {
       position: absolute;
-      left: 50%;
-      top: calc(var(--rm-top-offset, 0px) + 10px);
+      left: calc(var(--rm-shaft-x, 0px) + var(--rm-shaft-w, 400px) / 2);
+      top: calc(var(--rm-top-offset, 0px) + 150px);
       transform: translateX(-50%);
       border-color: #f97316;
       color: #fed7aa;
@@ -355,6 +355,19 @@ export function injectGameStyles(): void {
       font-size: 11px;
       color: #cbd5e1;
       font-weight: 800;
+    }
+    .rm-chain {
+      position: absolute;
+      top: calc(var(--rm-top-offset, 0px) + 100px);
+      left: calc(var(--rm-shaft-x, 0px) + var(--rm-shaft-w, 400px) / 2);
+      transform-origin: 50% 50%;
+      pointer-events: none;
+      z-index: 13;
+      font-family: 'Lilita One', 'Fredoka', system-ui, sans-serif;
+      font-weight: 900;
+      white-space: nowrap;
+      text-shadow: 0 3px 0 #1a1310, 0 0 14px rgba(0, 0, 0, 0.6);
+      letter-spacing: 0.5px;
     }
     .rm-quick-pop {
       animation: rmQuickPop 0.28s ease-out;

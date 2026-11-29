@@ -1,4 +1,5 @@
 import {
+  GOBLIN_CONFIG,
   LASER_DAMAGE_MULT,
   PHYSICS_CONFIG,
   SKILL_CONFIG,
@@ -45,6 +46,8 @@ export interface PhysicsEvents {
   onBossWeakPointHit?: (block: BlockEntity, damage: number) => void;
   onBossShardHit?: (shard: BlockEntity) => void;
   onBossShardSalvaged?: (shard: BlockEntity) => void;
+  /** Treasure Goblin ran out of time and escaped (no payout). */
+  onGoblinEscaped?: (goblin: BlockEntity) => void;
   onPickupCollected?: (orb: Orb, pickup: BlockEntity) => void;
   onLightningArc?: (x1: number, y1: number, x2: number, y2: number, target: BlockEntity) => void;
   onBlockCrit?: (block: BlockEntity, damage: number) => void;
@@ -53,7 +56,8 @@ export interface PhysicsEvents {
   onOrbExpired?: (orb: Orb) => void;
 }
 
-const TRAIL_CAPACITY = 14;
+// Longer trails are drawn as blades get stronger (Renderer trims to the power-based length)
+export const TRAIL_CAPACITY = 28;
 const HEIGHT_SAMPLE_CAPACITY = 16;
 
 export class PhysicsEngine {
@@ -145,6 +149,10 @@ export class PhysicsEngine {
         block.y += block.vy * dt;
         block.x += Math.sin(block.y * 0.03 + block.id) * 18 * dt;
         block.x = clamp(block.x, 8, PHYSICS_CONFIG.SHAFT_WIDTH - block.width - 8);
+      }
+      if (block.kind === 'goblin') {
+        this.stepGoblin(block, orbs, dt);
+        if (!block.alive) continue;
       }
       if (block.burnTimer && block.burnTimer > 0 && block.burnDps && Number.isFinite(block.hp)) {
         block.burnTimer = Math.max(0, block.burnTimer - dt);
@@ -249,6 +257,49 @@ export class PhysicsEngine {
       orbs.push(this.cloneBuffer[i]);
       aliveCount++;
     }
+  }
+
+  /** Treasure Goblin: patrols its empty row span, sprints away from nearby blades, escapes on timeout. */
+  private stepGoblin(goblin: BlockEntity, orbs: Orb[], dt: number): void {
+    goblin.lifeS = (goblin.lifeS ?? 0) - dt;
+    if (goblin.lifeS <= 0) {
+      goblin.alive = false;
+      this.events.onGoblinEscaped?.(goblin);
+      return;
+    }
+    const minX = goblin.minX ?? 0;
+    const maxX = (goblin.maxX ?? PHYSICS_CONFIG.SHAFT_WIDTH) - goblin.width;
+    const cx = goblin.x + goblin.width * 0.5;
+    const cy = goblin.y + goblin.height * 0.5;
+    let speed = Math.abs(goblin.vx ?? 0) || 1;
+    let dir = (goblin.vx ?? 1) >= 0 ? 1 : -1;
+    let nearest = Number.POSITIVE_INFINITY;
+    let threatX = 0;
+    for (let i = 0; i < orbs.length; i++) {
+      const o = orbs[i];
+      if (!o.alive) continue;
+      const d = Math.hypot(o.x - cx, o.y - cy);
+      if (d < nearest) {
+        nearest = d;
+        threatX = o.x;
+      }
+    }
+    if (nearest <= GOBLIN_CONFIG.FLEE_RADIUS_PX) {
+      dir = cx >= threatX ? 1 : -1;
+      speed = Math.max(speed, GOBLIN_CONFIG.FLEE_SPEED);
+    } else {
+      speed = Math.max(GOBLIN_CONFIG.PATROL_SPEED, speed - 160 * dt);
+    }
+    let nx = goblin.x + dir * speed * dt;
+    if (nx <= minX) {
+      nx = minX;
+      dir = 1;
+    } else if (nx >= maxX) {
+      nx = Math.max(minX, maxX);
+      dir = -1;
+    }
+    goblin.x = nx;
+    goblin.vx = dir * speed;
   }
 
   private pushTrailPoint(orb: Orb): void {
@@ -469,6 +520,34 @@ export class PhysicsEngine {
           }
           this.events.onBumperHit?.(orb, block, coins);
           continue;
+        }
+        continue;
+      }
+
+      // Treasure Goblin: any blade touch catches it (blade passes through, no bounce cost)
+      if (block.kind === 'goblin') {
+        const gx = block.x + block.width * 0.5;
+        const gy = block.y + block.height * 0.5;
+        const minDist = orb.radius + (block.radius || GOBLIN_CONFIG.RADIUS);
+        const gdx = orb.x - gx;
+        const gdy = orb.y - gy;
+        if (
+          gdx * gdx + gdy * gdy < minDist * minDist ||
+          this.segmentCircleHit(stepStartX, stepStartY, orb.x, orb.y, gx, gy, minDist)
+        ) {
+          this.damageBlockDirect(
+            block,
+            block.hp + orb.damage,
+            entities,
+            oreValueLevel,
+            orbSizeLevel,
+            prestigeLevel,
+            ascensionTier,
+            orb.damage,
+            modifiers,
+            orb,
+            true
+          );
         }
         continue;
       }
@@ -1189,7 +1268,9 @@ export class PhysicsEngine {
         const d = Math.hypot(bx - orb.x, by - orb.y);
         if (d > 300 || d < 4) continue;
         const priority =
-          b.kind === 'boss_core'
+          b.kind === 'goblin'
+            ? 4.5
+            : b.kind === 'boss_core'
             ? 4.0
             : b.kind === 'tnt'
             ? 3.2
@@ -1295,6 +1376,7 @@ export class PhysicsEngine {
       const b = entities[i];
       if (!b.alive || !Number.isFinite(b.hp) || b.kind === 'boss_armor') continue;
       if (b.kind === 'pickup_split' || b.kind === 'pickup_magnet' || b.kind === 'pickup_overclock') continue;
+      if (b.kind === 'goblin') continue;
       if (b.y < cameraY + 30 || b.y > cameraY + 650) continue;
       const isWeak =
         b.kind === 'boss_core' &&
@@ -1449,7 +1531,8 @@ export class PhysicsEngine {
             b.kind === 'pickup_split' ||
             b.kind === 'pickup_magnet' ||
             b.kind === 'pickup_overclock' ||
-            b.kind === 'boss_shard'
+            b.kind === 'boss_shard' ||
+            b.kind === 'goblin'
           ) {
             continue;
           }

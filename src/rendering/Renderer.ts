@@ -15,6 +15,8 @@ import type { ParticlePool } from './ParticlePool';
 import { SpriteAtlas, sharedSpriteAtlas } from './SpriteAtlas';
 
 export interface RenderSceneState {
+  /** 0..1 visual blade power (drives trail length, width, brightness and glow). */
+  bladePower?: number;
   cameraY: number;
   baseDepthMeters: number;
   launcherX: number;
@@ -255,7 +257,7 @@ export class Renderer {
     for (let i = 0; i < scene.orbs.length; i++) {
       const orb = scene.orbs[i];
       if (!orb.alive) continue;
-      this.renderOrb(ctx, orb, scene.skin, overclockActive, scene.timeS);
+      this.renderOrb(ctx, orb, scene.skin, overclockActive, scene.timeS, scene.bladePower ?? 0);
     }
 
     // World Effects, Particles & Floating Text
@@ -871,6 +873,11 @@ export class Renderer {
       return;
     }
 
+    if (b.kind === 'goblin') {
+      this.renderGoblin(ctx, b, biome, timeS);
+      return;
+    }
+
     if (b.kind === 'boss_shard') {
       const shardSprite = this.atlas.getBlockSprite('boss_shard', biome, b.col, b.row);
       ctx.save();
@@ -1232,13 +1239,101 @@ export class Renderer {
     ctx.restore();
   }
 
+  /** Treasure Goblin: a scurrying, glowing treasure chest trailed by orbiting coins. */
+  private renderGoblin(ctx: CanvasRenderingContext2D, b: BlockEntity, biome: BiomeSpec, timeS: number): void {
+    const cx = b.x + b.width * 0.5;
+    const cy = b.y + b.height * 0.5;
+    const r = b.radius || 22;
+    const dir = (b.vx ?? 1) >= 0 ? 1 : -1;
+    const hop = Math.abs(Math.sin(timeS * 14 + b.id)) * 5;
+    const urgent = (b.lifeS ?? 99) < 2.5;
+    ctx.save();
+    ctx.translate(cx, cy - hop);
+    // Speed lines streaming behind it (unmistakably alive, unlike a static vault)
+    ctx.save();
+    ctx.strokeStyle = 'rgba(253, 224, 71, 0.7)';
+    ctx.lineWidth = 2.5;
+    ctx.lineCap = 'round';
+    for (let i = 0; i < 3; i++) {
+      const ly = (i - 1) * r * 0.45;
+      const len = r * (0.9 + 0.35 * Math.sin(timeS * 22 + i * 2));
+      ctx.beginPath();
+      ctx.moveTo(-dir * r * 1.15, ly);
+      ctx.lineTo(-dir * (r * 1.15 + len), ly);
+      ctx.stroke();
+    }
+    ctx.restore();
+    // Bright gold aura (pulses red-gold when it is about to escape)
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const pulse = 0.65 + 0.25 * Math.sin(timeS * (urgent ? 18 : 6));
+    const aura = ctx.createRadialGradient(0, 0, 2, 0, 0, r * 2.4);
+    aura.addColorStop(0, urgent ? `rgba(251, 146, 60, ${pulse})` : `rgba(253, 224, 71, ${pulse})`);
+    aura.addColorStop(0.55, urgent ? 'rgba(249, 115, 22, 0.25)' : 'rgba(250, 204, 21, 0.25)');
+    aura.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = aura;
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 2.4, 0, Math.PI * 2);
+    ctx.fill();
+    // Twinkling star above its head
+    const star = this.atlas.getAdditiveVfxSprite('spark_star');
+    if (star) {
+      const ss = r * (1.1 + 0.35 * Math.sin(timeS * 9));
+      ctx.globalAlpha = 0.9;
+      ctx.drawImage(star, -ss * 0.5, -r * 1.75 - ss * 0.5, ss, ss);
+    }
+    ctx.restore();
+    // Spinning dashed gold ring
+    ctx.save();
+    ctx.rotate(timeS * 3);
+    ctx.strokeStyle = urgent ? '#fb923c' : '#fde047';
+    ctx.lineWidth = 3;
+    ctx.setLineDash([7, 6]);
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 1.45, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+    // Orbiting coins
+    for (let i = 0; i < 3; i++) {
+      const a = timeS * 5 + (i * Math.PI * 2) / 3;
+      const frame = (Math.floor(timeS * 10 + i) % 4) as 0 | 1 | 2 | 3;
+      const coin = this.atlas.getCoinSprite(frame);
+      const ox = Math.cos(a) * r * 1.35;
+      const oy = Math.sin(a) * r * 0.6 - r * 0.2;
+      if (coin) {
+        ctx.drawImage(coin, ox - 7, oy - 7, 14, 14);
+      } else {
+        ctx.fillStyle = '#fbbf24';
+        ctx.beginPath();
+        ctx.arc(ox, oy, 5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    // Chest body, leaning into its run direction
+    ctx.rotate(Math.sin(timeS * 14 + b.id) * 0.12 + dir * 0.08);
+    ctx.scale(dir, 1);
+    const chest = this.atlas.getBlockSprite('vault', biome, b.col, b.row);
+    const size = r * 2.2;
+    if (chest) {
+      ctx.drawImage(chest, -size * 0.5, -size * 0.5, size, size * 0.86);
+    } else {
+      ctx.fillStyle = '#b45309';
+      ctx.fillRect(-r, -r * 0.8, r * 2, r * 1.6);
+      ctx.fillStyle = '#fde047';
+      ctx.fillRect(-r * 0.25, -r * 0.3, r * 0.5, r * 0.5);
+    }
+    ctx.restore();
+  }
+
   private renderOrb(
     ctx: CanvasRenderingContext2D,
     orb: Orb,
     skin: SkinSpec,
     overclockActive: boolean = false,
-    timeS: number = 0
+    timeS: number = 0,
+    bladePower: number = 0
   ): void {
+    const power = Math.max(0, Math.min(1, bladePower));
     const lowBounces = orb.bouncesLeft <= 2 || orb.overheatDraining;
     const trailColor = lowBounces
       ? '#f59e0b'
@@ -1247,17 +1342,38 @@ export class Renderer {
       : skin.trailColor;
     const comboScale = 1 + Math.min(0.4, orb.comboCount * 0.025);
 
-    // Luminous gold-orange / overclocked cyan curved comet ribbon trail
+    // Luminous comet ribbon trail: longer, wider and brighter as the blade gets stronger
     if (orb.trail.length > 1) {
+      const visiblePts = Math.round(12 + 16 * power);
+      const start = Math.max(1, orb.trail.length - visiblePts + 1);
+      const span = orb.trail.length - start + 1;
+      const widthMult = orb.radius * 1.2 * comboScale * (1 + 0.35 * power);
+      const alphaMult = 0.72 + 0.2 * power;
       ctx.save();
-      for (let i = 1; i < orb.trail.length; i++) {
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = trailColor;
+      if (power >= 0.35) {
+        // Additive glow sheath for powered-up blades
+        ctx.globalCompositeOperation = 'lighter';
+        for (let i = start; i < orb.trail.length; i++) {
+          const prev = orb.trail[i - 1];
+          const curr = orb.trail[i];
+          const t = (i - start + 1) / span;
+          ctx.globalAlpha = t * 0.22 * power;
+          ctx.lineWidth = widthMult * t * 2.1;
+          ctx.beginPath();
+          ctx.moveTo(prev.x, prev.y);
+          ctx.lineTo(curr.x, curr.y);
+          ctx.stroke();
+        }
+        ctx.globalCompositeOperation = 'source-over';
+      }
+      for (let i = start; i < orb.trail.length; i++) {
         const prev = orb.trail[i - 1];
         const curr = orb.trail[i];
-        const t = i / orb.trail.length;
-        ctx.strokeStyle = trailColor;
-        ctx.globalAlpha = t * 0.72;
-        ctx.lineWidth = orb.radius * 1.2 * comboScale * t;
-        ctx.lineCap = 'round';
+        const t = (i - start + 1) / span;
+        ctx.globalAlpha = Math.min(1, t * alphaMult);
+        ctx.lineWidth = widthMult * t;
         ctx.beginPath();
         ctx.moveTo(prev.x, prev.y);
         ctx.lineTo(curr.x, curr.y);

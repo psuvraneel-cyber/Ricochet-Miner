@@ -22,6 +22,8 @@ interface BiomeMusicTheme {
   readonly hatMask: readonly number[];
 }
 
+const HYPE_GAIN = 1.3;
+
 function midiToHz(midi: number): number {
   return 440 * Math.pow(2, (midi - 69) / 12);
 }
@@ -366,6 +368,8 @@ export class MusicEngine {
   private activeIntensity: MusicIntensity = 'chill';
   private pendingIntensity: MusicIntensity = 'chill';
   private modalMuffled = false;
+  /** Frenzy "hype" lift: music bus gain raised while active. */
+  private hypeActive = false;
   private bossActive = false;
 
   private readonly trackUrls = new Map<string, string>();
@@ -830,7 +834,18 @@ export class MusicEngine {
     if (!this.ctx || !this.modalFilter || !this.modalGain) return;
     const now = this.ctx.currentTime;
     this.modalFilter.frequency.setTargetAtTime(this.modalMuffled ? 780 : 18000, now, 0.14);
-    this.modalGain.gain.setTargetAtTime(this.modalMuffled ? 0.58 : 1.0, now, 0.14);
+    this.modalGain.gain.setTargetAtTime((this.modalMuffled ? 0.58 : 1.0) * (this.hypeActive ? HYPE_GAIN : 1), now, 0.14);
+  }
+
+  /** Lift the music during Frenzy (gain only, so MP3 deck scheduling stays in sync). */
+  setHype(active: boolean): void {
+    if (active === this.hypeActive) return;
+    this.hypeActive = active;
+    this.syncModalFilter();
+  }
+
+  isHypeActive(): boolean {
+    return this.hypeActive;
   }
 
   private syncMasterFilterCutoff(): void {

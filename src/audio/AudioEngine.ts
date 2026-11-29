@@ -1319,6 +1319,74 @@ export class AudioEngine {
     osc.stop(now + 0.15);
   }
 
+  /** Rising pentatonic tick for hit-chain milestones and the Shot-1 cascade (step 0..14). */
+  playChainTick(step: number, worldX?: number): void {
+    const s = this.ensureSfxContext();
+    if (!s || !this.playSoundThrottled('chain_tick', 55)) return;
+    const rate = Math.min(2.1, pentatonicRate(Math.max(0, Math.min(14, Math.floor(step))), 0));
+    if (this.playSample('sfx_coin', { volume: 0.5, rate, pitchSpread: 0.01, worldX, priority: 2 })) return;
+    const { ctx, out } = s;
+    const dest = this.createPannedDest(ctx, out, worldX);
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(880 * rate, now);
+    gain.gain.setValueAtTime(0.09, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    osc.connect(gain).connect(dest);
+    this.registerVoice(ctx, osc, gain, [], 2);
+    osc.start(now);
+    osc.stop(now + 0.17);
+  }
+
+  /** Upward sweep stinger when Frenzy kicks in. */
+  playRiser(): void {
+    const s = this.ensureSfxContext();
+    if (!s || !this.playSoundThrottled('riser', 400)) return;
+    const { ctx, out } = s;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(180, now);
+    osc.frequency.exponentialRampToValueAtTime(1100, now + 0.55);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.exponentialRampToValueAtTime(0.06, now + 0.4);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.62);
+    const filters: AudioNode[] = [];
+    if (typeof ctx.createBiquadFilter === 'function') {
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(900, now);
+      lp.frequency.exponentialRampToValueAtTime(6000, now + 0.55);
+      osc.connect(lp).connect(gain);
+      filters.push(lp);
+    } else {
+      osc.connect(gain);
+    }
+    gain.connect(out);
+    this.registerVoice(ctx, osc, gain, filters, 2);
+    osc.start(now);
+    osc.stop(now + 0.64);
+  }
+
+  /** Big payout cue (Treasure Goblin caught). */
+  playJackpot(worldX?: number): void {
+    this.playFanfare();
+    const s = this.ensureSfxContext();
+    if (!s) return;
+    for (let i = 0; i < 5; i++) {
+      const rate = Math.min(2.1, pentatonicRate(4 + i * 2, 0));
+      this.playSample('sfx_coin', { volume: 0.45, rate, pitchSpread: 0.01, worldX, priority: 2, delaySec: 0.06 * i });
+    }
+  }
+
+  /** Frenzy music lift (see MusicEngine.setHype). */
+  setMusicHype(active: boolean): void {
+    this.music.setHype(active);
+  }
+
   playLaserBeam(worldX?: number): void {
     const s = this.ensureSfxContext();
     if (!s || !this.playSoundThrottled('laser', 80)) return;

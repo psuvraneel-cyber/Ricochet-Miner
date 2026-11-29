@@ -54,6 +54,10 @@ export interface BlockEntity {
   burnTimer?: number;
   burnDps?: number;
   vy?: number; // falling Boss Shards
+  vx?: number; // Treasure Goblin horizontal speed
+  minX?: number; // Treasure Goblin run span (left edge, px)
+  maxX?: number; // Treasure Goblin run span (right edge, px)
+  lifeS?: number; // Treasure Goblin time left before it escapes
   hitsRemaining?: number; // for pinball bumper (5 hits)
   bossCoreIndex?: number; // 0, 1, 2 for boss_core
   portalTargetId?: number; // for portal_entry -> portal_exit
