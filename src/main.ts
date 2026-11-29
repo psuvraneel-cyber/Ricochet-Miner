@@ -65,6 +65,11 @@ function safeLocalStorage(): StorageLike | null {
   }
 }
 
+/** Deterministic per-run shaft seed (stable across shop open/close, new after each run). */
+function shaftSeedForRun(runsCompleted: number): number {
+  return (0x5249434f ^ Math.imul(runsCompleted + 1, 2654435761)) >>> 0;
+}
+
 const COIN_POOL_SIZE = 96;
 const FIRST_RUN_AIM_ASSIST_DEG = 15;
 const FIRST_RUN_PAYOUT_FLOOR = 40;
@@ -1084,12 +1089,17 @@ class RicochetMinerApp {
     this.floatingText.clear();
     this.juice.clear();
 
+    const firstRun = this.save.runsCompleted === 0;
     this.generator.reset({
       baseRowOffset: this.progression.getBaseRowOffset(this.save),
       luckLevel: this.save.upgrades.luck,
       bossGateHpByBiome: this.save.bossGateHpByBiome,
       unlockedBiomeIndex: this.save.unlockedBiomeIndex,
       ascensionTier: this.save.ascensionTier,
+      // Fresh layout every run (was a constant seed: every Quarry run was identical);
+      // the hand-built TNT starter cluster only appears on the very first run.
+      seed: firstRun ? undefined : shaftSeedForRun(this.save.runsCompleted),
+      ftueCluster: firstRun,
     });
     this.generator.ensureChunksUpToRow(24, this.entities);
     this.renderer.prefetchForBiome(this.progression.getSelectedBiome(this.save).index, this.save.equippedSkin);
@@ -1592,6 +1602,7 @@ class RicochetMinerApp {
     PlatformSDK.clearAllBanners();
     const shouldTryMidgame =
       !this.skipNextMidgameBreak &&
+      this.runElapsedS >= AD_CONFIG.MIDGAME_MIN_RUN_S &&
       PlatformSDK.canShowRewardedAds() &&
       this.monetization.canShowMidgameAd();
     this.skipNextMidgameBreak = false;

@@ -7,8 +7,10 @@ export type RewardedPlacementId =
   | 'rv_skin_progress';
 
 export const AD_CONFIG = {
-  MIDGAME_GRACE_PERIOD_S: 180,
-  MIDGAME_COOLDOWN_S: 150,
+  MIDGAME_GRACE_PERIOD_S: 300,
+  MIDGAME_COOLDOWN_S: 240,
+  /** Never interrupt right after a short run (keeps interstitials off the early loop). */
+  MIDGAME_MIN_RUN_S: 20,
   PRE_AD_CUE_S: 0.4,
   RV_DOUBLE_RUN_RATIO: 1.2,
   RV_DOUBLE_RUN_COOLDOWN_RUNS: 2,
