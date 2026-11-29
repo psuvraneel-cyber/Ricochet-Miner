@@ -40,6 +40,7 @@ import {
 import type { ChunkSpriteKey } from './rendering/SpriteAtlas';
 import { ArtifactSystem } from './systems/ArtifactSystem';
 import { HitChain } from './systems/HitChain';
+import { VaultDraftGate } from './systems/VaultDraftGate';
 import { bossGateDestroyedFraction, computeNextGoal } from './systems/NextGoal';
 import { pickCoreUpgrades, pickQuickUpgrades } from './systems/QuickUpgrades';
 import { QuickUpgradeBar } from './ui/QuickUpgradeBar';
@@ -144,7 +145,7 @@ class RicochetMinerApp {
   private goblinSpawnAtS = -1;
   private goblinNextTryS = 0;
   private goblinSpawned = false;
-  private vaultDraftsThisRun = 0;
+  private vaultDrafts = new VaultDraftGate(MAX_VAULT_DRAFTS_PER_RUN);
   private quickDock!: QuickUpgradeBar;
   private quickDockKey = '';
   private goldRushArmed = false;
@@ -853,11 +854,8 @@ class RicochetMinerApp {
           this.juice.triggerHitStop(0.04);
           this.floatingText.spawn(cx, cy - 18, '+1 SHARD!', '#e879f9', 1.25);
           PlatformSDK.happytime();
-          // Relics are scarce: one vault draft per run (boss gates still draft)
-          if (this.vaultDraftsThisRun < MAX_VAULT_DRAFTS_PER_RUN) {
-            this.vaultDraftsThisRun++;
-            this.openPerkDraft('vault');
-          }
+          // Relics are scarce: one vault draft per shaft (boss gates still draft)
+          this.vaultDrafts.onVaultBroken(() => this.openPerkDraft('vault'));
         }
 
         if (payout > 0 && !isGoblin) {
@@ -1567,10 +1565,11 @@ class RicochetMinerApp {
     }
   }
 
-  private openPerkDraft(source: 'vault' | 'boss'): void {
-    if (this.stateMachine.state !== 'RUNNING') return;
+  /** Opens a Relic Draft; returns false when it can't (not RUNNING, e.g. another draft is open). */
+  private openPerkDraft(source: 'vault' | 'boss'): boolean {
+    if (this.stateMachine.state !== 'RUNNING') return false;
     const choices = this.artifacts.rollDraftChoices(3);
-    if (choices.length === 0) return;
+    if (choices.length === 0) return false;
     this.audio.playPerkOpen(source === 'vault' ? 180 : 0);
     this.stateMachine.transition('PERK_DRAFT');
     this.perkDraftModal.show({
@@ -1587,12 +1586,14 @@ class RicochetMinerApp {
         }
       },
     });
+    return true;
   }
 
   private resetShaft(): void {
     this.entities = [];
     this.orbs.length = 0;
     this.artifacts.resetRun();
+    this.vaultDrafts.reset();
     this.magPulseShockwaves.length = 0;
     this.lightningArcs.length = 0;
     for (let i = 0; i < COIN_POOL_SIZE; i++) {
@@ -1649,7 +1650,6 @@ class RicochetMinerApp {
     this.audio.setMusicHype(false);
     this.goblinSpawned = false;
     this.goblinNextTryS = 0;
-    this.vaultDraftsThisRun = 0;
     this.goblinSpawnAtS =
       this.save.runsCompleted >= GOBLIN_CONFIG.MIN_RUNS_COMPLETED && Math.random() < GOBLIN_CONFIG.SPAWN_CHANCE
         ? GOBLIN_CONFIG.SPAWN_DELAY_MIN_S +
