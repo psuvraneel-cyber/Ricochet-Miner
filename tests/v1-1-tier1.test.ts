@@ -6,7 +6,8 @@ import { MAX_CANVAS_DPR, ViewportManager } from '../src/core/ViewportManager';
 import { getDefaultAimMode } from '../src/core/aimDefaults';
 import { SpriteAtlas } from '../src/rendering/SpriteAtlas';
 import { PhysicsEngine } from '../src/physics/PhysicsEngine';
-import { CloudSaveQueue, createDefaultSave, parseAndMigrateSave } from '../src/sdk/SaveManager';
+import { CloudSaveQueue, LOCAL_SAVE_KEY, SaveManager, createDefaultSave, parseAndMigrateSave } from '../src/sdk/SaveManager';
+import { TAB_OWNER_KEY, TabCoordinator } from '../src/core/TabCoordinator';
 import type { SkinSpec } from '../src/config/gameConfig';
 import { RetentionSystem } from '../src/systems/RetentionSystem';
 import { FTUE_TARGET_WORLD } from '../src/ui/FTUEOverlay';
@@ -285,6 +286,76 @@ describe('v1.1 Tier 1 — cloud save ordering & sprite retry', () => {
       nowSpy.mockRestore();
       delete (globalThis as { Image?: unknown }).Image;
     }
+  });
+});
+
+describe('v1.1 — cross-tab save safety', () => {
+  function memStorage() {
+    const mem = new Map<string, string>();
+    return { mem, getItem: (k: string) => mem.get(k) ?? null, setItem: (k: string, v: string) => void mem.set(k, v) };
+  }
+
+  it('a tab that is superseded by another tab loses ownership exactly once', () => {
+    const store = memStorage();
+    let lost = 0;
+    const a = new TabCoordinator(store, () => lost++, 'tab-a');
+    const b = new TabCoordinator(store, () => {}, 'tab-b');
+    a.claim(1);
+    expect(a.isOwner()).toBe(true);
+    b.claim(2);
+    // Browsers deliver `storage` events only to the *other* tabs
+    a.handleStorageEvent({ key: TAB_OWNER_KEY, newValue: store.getItem(TAB_OWNER_KEY) });
+    a.handleStorageEvent({ key: TAB_OWNER_KEY, newValue: store.getItem(TAB_OWNER_KEY) });
+    expect(a.isOwner()).toBe(false);
+    expect(b.isOwner()).toBe(true);
+    expect(lost).toBe(1);
+  });
+
+  it('ignores unrelated keys, malformed values and its own claim', () => {
+    const store = memStorage();
+    let lost = 0;
+    const a = new TabCoordinator(store, () => lost++, 'tab-a');
+    a.claim();
+    a.handleStorageEvent({ key: LOCAL_SAVE_KEY, newValue: '{}' });
+    a.handleStorageEvent({ key: TAB_OWNER_KEY, newValue: 'not json' });
+    a.handleStorageEvent({ key: TAB_OWNER_KEY, newValue: store.getItem(TAB_OWNER_KEY) });
+    expect(a.isOwner()).toBe(true);
+    expect(lost).toBe(0);
+  });
+
+  it('refuses to overwrite a save that another tab pushed further ahead', () => {
+    const store = memStorage();
+    const tabA = new SaveManager(store);
+    const tabB = new SaveManager(store);
+    const loaded = createDefaultSave(1);
+    loaded.totalCoinsEarned = 100;
+    loaded.coins = 100;
+    tabA.saveLocal(loaded);
+
+    // Tab B keeps playing from the same load and saves more progress
+    const bSave = tabB.loadLocal();
+    bSave.totalCoinsEarned = 900;
+    bSave.coins = 400;
+    expect(tabB.saveLocalGuarded(bSave).ok).toBe(true);
+
+    // Tab A still holds its stale snapshot and tries to save
+    const stale = tabA.saveLocalGuarded(loaded);
+    expect(stale.ok).toBe(false);
+    if (!stale.ok) expect(stale.newer.totalCoinsEarned).toBe(900);
+    expect(JSON.parse(store.getItem(LOCAL_SAVE_KEY)!).totalCoinsEarned).toBe(900);
+  });
+
+  it('writes normally when its snapshot is level with or ahead of storage', () => {
+    const store = memStorage();
+    const sm = new SaveManager(store);
+    const s = createDefaultSave(1);
+    s.totalCoinsEarned = 50;
+    expect(sm.saveLocalGuarded(s).ok).toBe(true);
+    s.totalCoinsEarned = 50;
+    expect(sm.saveLocalGuarded(s).ok).toBe(true);
+    s.totalCoinsEarned = 75;
+    expect(sm.saveLocalGuarded(s).ok).toBe(true);
+    expect(JSON.parse(store.getItem(LOCAL_SAVE_KEY)!).totalCoinsEarned).toBe(75);
   });
 });
 

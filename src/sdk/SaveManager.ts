@@ -312,6 +312,29 @@ export class SaveManager {
     return json;
   }
 
+  /** Last save persisted to storage (by this or another tab), or null if none/unreadable. */
+  peekStored(nowMs: number = Date.now()): SaveData | null {
+    try {
+      const raw = this.storage?.getItem(LOCAL_SAVE_KEY) ?? this.memoryFallback.get(LOCAL_SAVE_KEY) ?? null;
+      return raw ? parseAndMigrateSave(raw, nowMs) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Writes `data` unless storage already holds a save that is further ahead (another tab earned
+   * more since we loaded). Progress only grows within a session, so a stored save with higher
+   * `totalCoinsEarned` means our snapshot is stale and must not replace it.
+   */
+  saveLocalGuarded(data: SaveData): { ok: true; json: string } | { ok: false; newer: SaveData } {
+    const stored = this.peekStored();
+    if (stored && stored.totalCoinsEarned > data.totalCoinsEarned) {
+      return { ok: false, newer: stored };
+    }
+    return { ok: true, json: this.saveLocal(data) };
+  }
+
   resetProgress(nowMs: number = Date.now()): SaveData {
     const fresh = createDefaultSave(nowMs);
     this.saveLocal(fresh);

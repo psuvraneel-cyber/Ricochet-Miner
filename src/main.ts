@@ -12,6 +12,7 @@ import {
 } from './config/gameConfig';
 import { getDefaultAimMode, type AimMode } from './core/aimDefaults';
 import { installCrashReporter, recordCrash, showFatalRetryScreen } from './core/CrashReporter';
+import { TabCoordinator } from './core/TabCoordinator';
 import { GameLoop } from './core/GameLoop';
 import { InputManager, type AimFeedback } from './core/InputManager';
 import { StateMachine } from './core/StateMachine';
@@ -30,6 +31,7 @@ import {
   parseAndMigrateSave,
   resolveSaveConflict,
   type SaveData,
+  type StorageLike,
 } from './sdk/SaveManager';
 import type { ChunkSpriteKey } from './rendering/SpriteAtlas';
 import { ArtifactSystem } from './systems/ArtifactSystem';
@@ -55,6 +57,14 @@ import { BiomeTheme } from './world/BiomeTheme';
 import type { BlockEntity, CoinDrop, CompanionDroneState, Orb } from './world/Entities';
 import { ShaftGenerator } from './world/ShaftGenerator';
 
+function safeLocalStorage(): StorageLike | null {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
 const COIN_POOL_SIZE = 96;
 const FIRST_RUN_AIM_ASSIST_DEG = 15;
 const FIRST_RUN_PAYOUT_FLOOR = 40;
@@ -71,6 +81,10 @@ class RicochetMinerApp {
   private uiRoot: HTMLElement;
   private adShield: HTMLDivElement;
   private saveManager = new SaveManager();
+  // Only the owning tab plays & saves; others pause so a stale snapshot never overwrites progress
+  private tabs = new TabCoordinator(safeLocalStorage(), () => this.suspendForOtherTab());
+  private suspendedForOtherTab = false;
+  private otherTabOverlay: HTMLDivElement | null = null;
   private cloudSaves = new CloudSaveQueue(
     (json) => PlatformSDK.saveCloudData(json),
     (err) => recordCrash('rejection', err)
@@ -209,6 +223,7 @@ class RicochetMinerApp {
     const cloudRaw = await PlatformSDK.loadCloudData();
     const cloudSave = cloudRaw ? parseAndMigrateSave(cloudRaw, nowMs) : null;
     this.save = resolveSaveConflict(localSave, cloudSave);
+    this.tabs.claim(nowMs);
 
     i18n.setLocale(this.save.settings.localeOverride ?? PlatformSDK.getLocale());
 
@@ -249,6 +264,7 @@ class RicochetMinerApp {
 
     if (typeof window !== 'undefined') {
       window.addEventListener('pagehide', () => this.persistSave(true));
+      window.addEventListener('storage', (e) => this.tabs.handleStorageEvent(e));
     }
 
     PlatformSDK.setAdLifecycleCallbacks({
@@ -263,6 +279,7 @@ class RicochetMinerApp {
       },
       onAfterAd: () => {
         this.adShield.style.display = 'none';
+        if (this.suspendedForOtherTab) return;
         this.audio.resumeFromAd();
         this.input.setLocked(false);
         this.stateMachine.resumeFromAd();
@@ -511,8 +528,9 @@ class RicochetMinerApp {
       onSimulateOneShotClear: () => this.simulateFinalGateClear(true),
       onSimulateElevatorClear: () => this.simulateFinalGateClear(false),
       onResetSave: () => {
-        this.save = createDefaultSave();
-        this.persistSave();
+        // Explicit reset bypasses the stale-snapshot guard (it intentionally lowers progress)
+        this.save = this.saveManager.resetProgress(PlatformSDK.getServerTimeMs());
+        this.cloudSaves.enqueue(JSON.stringify(this.save));
         this.resetShaft();
         this.ftue.setVisible(true);
       },
@@ -2081,6 +2099,7 @@ class RicochetMinerApp {
   }
 
   private persistSave(markActive: boolean = false): void {
+    if (!this.tabs.isOwner()) return;
     if (markActive) {
       // Never let a failing SDK clock lookup block the local checkpoint
       let nowMs = Date.now();
@@ -2093,12 +2112,85 @@ class RicochetMinerApp {
     }
     let json: string;
     try {
-      json = this.saveManager.saveLocal(this.save);
+      const res = this.saveManager.saveLocalGuarded(this.save);
+      if (!res.ok) {
+        // Another tab has saved further progress: never overwrite it with this stale snapshot
+        this.tabs.markLostOwnership();
+        return;
+      }
+      json = res.json;
     } catch (err) {
       recordCrash('error', err);
       return;
     }
     this.cloudSaves.enqueue(json);
+  }
+
+  /** Another tab took over: freeze this one and stop saving until the player picks it again. */
+  private suspendForOtherTab(): void {
+    if (this.suspendedForOtherTab) return;
+    this.suspendedForOtherTab = true;
+    PlatformSDK.gameplayStop();
+    this.input?.setLocked(true);
+    this.audio.pauseForAd();
+    this.stateMachine.transition('PAUSED');
+    this.showOtherTabOverlay();
+  }
+
+  private showOtherTabOverlay(): void {
+    if (!this.otherTabOverlay) {
+      const el = document.createElement('div');
+      el.style.cssText =
+        'position:absolute;inset:0;z-index:2000;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:24px;text-align:center;background:rgba(9,13,22,0.92);color:#f8fafc;font-weight:800;font-size:16px;pointer-events:auto;';
+      const msg = document.createElement('div');
+      msg.dataset.role = 'msg';
+      const btn = document.createElement('button');
+      btn.className = 'rm-btn rm-btn-green';
+      btn.dataset.role = 'play-here';
+      btn.style.minHeight = '48px';
+      btn.addEventListener('click', () => this.resumeFromOtherTab());
+      el.append(msg, btn);
+      this.uiRoot.appendChild(el);
+      this.otherTabOverlay = el;
+    }
+    const overlay = this.otherTabOverlay;
+    (overlay.querySelector('[data-role="msg"]') as HTMLElement).textContent = i18n.t('other_tab_open');
+    (overlay.querySelector('[data-role="play-here"]') as HTMLElement).textContent = i18n.t('play_here');
+    overlay.style.display = 'flex';
+  }
+
+  /** Take ownership back, adopting whatever progress the other tab saved. */
+  private resumeFromOtherTab(): void {
+    const nowMs = PlatformSDK.getServerTimeMs();
+    const latest = this.saveManager.peekStored(nowMs);
+    if (latest) this.save = latest;
+    this.tabs.claim(nowMs);
+    this.suspendedForOtherTab = false;
+    if (this.otherTabOverlay) this.otherTabOverlay.style.display = 'none';
+
+    this.shop.close();
+    this.summary.hide();
+    this.victoryModal.hide();
+    this.achievementsModal.hide();
+    this.retentionModals.hide();
+    this.settingsModal.hide();
+    this.perkDraftModal.hide();
+    this.titleOverlay.hideImmediate();
+
+    this.retention.refreshDailyQuestsIfNeeded(this.save, nowMs);
+    this.retention.syncLoginStreakState(this.save, nowMs);
+    this.audio.setUserMuted(this.save.settings.muted);
+    this.audio.setSfxMuted(this.save.settings.sfxMuted);
+    this.audio.setMusicVolume(this.save.settings.musicVolume ?? (this.save.settings.musicMuted ? 'off' : 'high'));
+    this.audio.resumeFromAd();
+
+    this.pausedFromState = null;
+    this.pendingVolleyOrbs = 0;
+    this.resetShaft();
+    this.input.setLocked(false);
+    this.ftue.setAimMode(this.save.settings.aimMode);
+    this.ftue.setVisible(!this.save.ftueDone);
+    this.resumeToAiming();
   }
 }
 
