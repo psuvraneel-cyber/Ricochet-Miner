@@ -55,6 +55,8 @@ export interface SaveData {
     day: number;
     lastClaimDate: string;
     claimedToday: boolean;
+    /** UTC day key for which `day` was last advanced (makes the daily sync idempotent). */
+    syncedDateKey?: string;
   };
   dailyQuests: {
     dateKey: string;
@@ -71,6 +73,8 @@ export interface SaveData {
     localeOverride?: string;
   };
   ftueDone: boolean;
+  /** Successful Mag-Pulse activations ever; drives the "TAP TO SLAM!" coach prompt. */
+  magPulseUses: number;
   lastActiveTimestamp: number;
 }
 
@@ -121,6 +125,7 @@ export function createDefaultSave(nowMs: number = Date.now()): SaveData {
       day: 1,
       lastClaimDate: '',
       claimedToday: false,
+      syncedDateKey: '',
     },
     dailyQuests: {
       dateKey: getUtcDayKey(nowMs),
@@ -136,6 +141,7 @@ export function createDefaultSave(nowMs: number = Date.now()): SaveData {
       aimModeUserSet: false,
     },
     ftueDone: false,
+    magPulseUses: 0,
     lastActiveTimestamp: nowMs,
   };
 }
@@ -219,6 +225,40 @@ export function resolveSaveConflict(localSave: SaveData, cloudSave: SaveData | n
   return cloudSave.saveTimestamp > localSave.saveTimestamp ? cloudSave : localSave;
 }
 
+/**
+ * Serializes cloud writes in save order and coalesces bursts: at most one write is in flight,
+ * and only the newest pending snapshot is written next, so an older snapshot can never land
+ * after a newer one.
+ */
+export class CloudSaveQueue {
+  private inFlight = false;
+  private pending: string | null = null;
+
+  constructor(
+    private readonly writer: (json: string) => Promise<void>,
+    private readonly onError: (err: unknown) => void = () => {}
+  ) {}
+
+  enqueue(json: string): void {
+    this.pending = json;
+    if (!this.inFlight) void this.drain();
+  }
+
+  private async drain(): Promise<void> {
+    this.inFlight = true;
+    while (this.pending !== null) {
+      const next = this.pending;
+      this.pending = null;
+      try {
+        await this.writer(next);
+      } catch (err) {
+        this.onError(err);
+      }
+    }
+    this.inFlight = false;
+  }
+}
+
 export interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
@@ -270,6 +310,29 @@ export class SaveManager {
       this.storageWriteFailed = true;
     }
     return json;
+  }
+
+  /** Last save persisted to storage (by this or another tab), or null if none/unreadable. */
+  peekStored(nowMs: number = Date.now()): SaveData | null {
+    try {
+      const raw = this.storage?.getItem(LOCAL_SAVE_KEY) ?? this.memoryFallback.get(LOCAL_SAVE_KEY) ?? null;
+      return raw ? parseAndMigrateSave(raw, nowMs) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Writes `data` unless storage already holds a save that is further ahead (another tab earned
+   * more since we loaded). Progress only grows within a session, so a stored save with higher
+   * `totalCoinsEarned` means our snapshot is stale and must not replace it.
+   */
+  saveLocalGuarded(data: SaveData): { ok: true; json: string } | { ok: false; newer: SaveData } {
+    const stored = this.peekStored();
+    if (stored && stored.totalCoinsEarned > data.totalCoinsEarned) {
+      return { ok: false, newer: stored };
+    }
+    return { ok: true, json: this.saveLocal(data) };
   }
 
   resetProgress(nowMs: number = Date.now()): SaveData {

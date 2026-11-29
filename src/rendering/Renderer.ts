@@ -67,6 +67,10 @@ export class Renderer {
     return this.atlas.getLogoEmblemUrl();
   }
 
+  prefetchForBiome(biomeIndex: number, skinId?: string): void {
+    this.atlas.prefetchForBiome(biomeIndex, skinId);
+  }
+
   render(layout: ViewportLayout, scene: RenderSceneState): void {
     const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const rawDt = Math.min(0.05, Math.max(0.001, (nowMs - this.lastFrameMs) * 0.001));

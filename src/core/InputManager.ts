@@ -68,6 +68,9 @@ export class InputManager {
     window.addEventListener('pointercancel', this.onPointerCancel);
     window.addEventListener('blur', this.onWindowBlur);
     this.canvas.addEventListener('contextmenu', this.onContextMenu);
+    // Belt-and-braces with CSS touch-action:none: block pull-to-refresh / overscroll
+    // navigation on browsers that only partially honour touch-action (iOS, in-app webviews)
+    this.canvas.addEventListener('touchmove', this.onTouchMove, { passive: false });
     window.addEventListener('wheel', this.onWheel, { passive: false });
     window.addEventListener('keydown', this.onKeyDown);
   }
@@ -85,6 +88,10 @@ export class InputManager {
 
   private onContextMenu = (e: MouseEvent): void => {
     e.preventDefault();
+  };
+
+  private onTouchMove = (e: TouchEvent): void => {
+    if (e.cancelable) e.preventDefault();
   };
 
   private onWheel = (e: WheelEvent): void => {
@@ -351,6 +358,7 @@ export class InputManager {
     window.removeEventListener('pointercancel', this.onPointerCancel);
     window.removeEventListener('blur', this.onWindowBlur);
     this.canvas.removeEventListener('contextmenu', this.onContextMenu);
+    this.canvas.removeEventListener('touchmove', this.onTouchMove);
     window.removeEventListener('wheel', this.onWheel);
     window.removeEventListener('keydown', this.onKeyDown);
   }

@@ -94,9 +94,14 @@ export class RetentionSystem {
     const todayKey = getUtcDayKey(nowMs);
     if (save.loginStreak.lastClaimDate === todayKey) {
       save.loginStreak.claimedToday = true;
+      save.loginStreak.syncedDateKey = todayKey;
       return;
     }
     save.loginStreak.claimedToday = false;
+    // Idempotent: boot, reloads and the claim itself all call this; advance `day` once per date.
+    // (Previously every call advanced it, so 2 reloads on Day 2 granted the Day 4 reward.)
+    if (save.loginStreak.syncedDateKey === todayKey) return;
+    save.loginStreak.syncedDateKey = todayKey;
     if (save.loginStreak.lastClaimDate) {
       const lastMs = Date.parse(`${save.loginStreak.lastClaimDate}T00:00:00Z`);
       const todayMs = Date.parse(`${todayKey}T00:00:00Z`);

@@ -56,6 +56,15 @@ export class AntiSoftlock {
     }
   }
 
+  /**
+   * Contact that redirects the orb but destroys nothing (bumpers, Mag-Pulse steering):
+   * clears wall-trap counters without resetting the stall-progress timer.
+   */
+  static onSoftContact(orb: Orb): void {
+    orb.consecutiveWallHits = 0;
+    orb.nonProgressBounces = 0;
+  }
+
   static updateStallWatchdog(orb: Orb, dt: number): boolean {
     if (orb.y > orb.maxProgressY + 24) {
       orb.maxProgressY = orb.y;

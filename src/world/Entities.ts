@@ -25,6 +25,8 @@ export interface Orb {
   overheatDraining: boolean;
   stallBoostApplied: boolean;
   portalCooldown: number;
+  /** Bonus bounces already granted by bumpers this flight (capped to stop endless pinball). */
+  bumperBonusGranted?: number;
   isClone: boolean;
   isOverdrive: boolean;
   trail: Array<{ x: number; y: number }>;

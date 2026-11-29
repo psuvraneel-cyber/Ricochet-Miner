@@ -114,6 +114,7 @@ export class PhysicsEngine {
       overheatDraining: false,
       stallBoostApplied: false,
       portalCooldown: 0,
+      bumperBonusGranted: 0,
       isClone,
       isOverdrive,
       trail: [trailPool[0]],
@@ -422,12 +423,29 @@ export class PhysicsEngine {
           orb.vy *= PHYSICS_CONFIG.RESTITUTION_BUMPER;
           this.normalizeOrbSpeed(orb);
 
-          orb.bouncesLeft = Math.min(
-            orb.maxBounces + 6,
-            orb.bouncesLeft + PHYSICS_CONFIG.BUMPER_BOUNCE_BONUS
-          );
+          // Cap bumper refunds per flight: once the shaft is cleared, surviving bumpers used to
+          // refund +2 bounces forever and keep the blade pinballing for 1-3 minutes of ~0 income.
+          const granted = orb.bumperBonusGranted ?? 0;
+          const capApplies = block.biomeIndex < PHYSICS_CONFIG.BUMPER_CAP_BIOME_LIMIT;
+          const bonus = capApplies
+            ? Math.max(
+                0,
+                Math.min(PHYSICS_CONFIG.BUMPER_BOUNCE_BONUS, PHYSICS_CONFIG.BUMPER_BONUS_CAP_PER_ORB - granted)
+              )
+            : PHYSICS_CONFIG.BUMPER_BOUNCE_BONUS;
+          if (bonus > 0) {
+            orb.bumperBonusGranted = granted + bonus;
+            orb.bouncesLeft = Math.min(orb.maxBounces + 6, orb.bouncesLeft + bonus);
+          }
           orb.comboCount++;
-          AntiSoftlock.onBlockHit(orb);
+          if (capApplies) {
+            // Early biomes: a bumper is not "progress" and must not reset the stall watchdog
+            AntiSoftlock.onSoftContact(orb);
+          } else {
+            // Deep biomes: bumper refunds sustain boss-gate grinding; true idle pinball is
+            // ended game-side by the no-damage auto-recall (main.ts AUTO_RECALL_IDLE_S)
+            AntiSoftlock.onBlockHit(orb);
+          }
 
           const coins = Math.round(
             calcCoinValue(
@@ -1162,6 +1180,7 @@ export class PhysicsEngine {
       // Steer orb toward nearest high-value target (boss_core > vault > tnt > ore > strata)
       let bestTarget: BlockEntity | null = null;
       let bestScore = -1;
+      let damagedAny = false;
       for (let j = 0; j < entities.length; j++) {
         const b = entities[j];
         if (!b.alive || !Number.isFinite(b.hp) || b.kind === 'boss_armor') continue;
@@ -1185,6 +1204,7 @@ export class PhysicsEngine {
           bestTarget = b;
         }
         if (d <= SKILL_CONFIG.MAG_PULSE_RADIUS_PX) {
+          damagedAny = true;
           this.damageBlockDirect(
             b,
             orb.damage * 0.45,
@@ -1212,7 +1232,13 @@ export class PhysicsEngine {
         orb.vy = Math.abs(orb.vy) + 180;
         this.normalizeOrbSpeed(orb);
       }
-      AntiSoftlock.onBlockHit(orb);
+      // A pulse that actually damaged blocks is progress; one fired into an empty corridor is
+      // not (resetting the watchdog there let pulse-spam keep a blade alive indefinitely).
+      if (damagedAny) {
+        AntiSoftlock.onBlockHit(orb);
+      } else {
+        AntiSoftlock.onSoftContact(orb);
+      }
     }
 
     return pulses;

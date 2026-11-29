@@ -267,6 +267,7 @@ export function injectGameStyles(): void {
       flex: 1 1 auto;
       min-height: 0;
       overflow-y: auto;
+      overscroll-behavior: contain;
       scrollbar-width: none;
       -ms-overflow-style: none;
       padding-right: 1px;
@@ -501,13 +502,83 @@ export function injectGameStyles(): void {
       pointer-events: none;
       z-index: 15;
     }
-    .rm-ftue-hand {
-      display: inline-block;
-      animation: rmPull 1.3s ease-in-out infinite;
+    .rm-ftue-marker {
+      position: absolute;
+      width: 0;
+      height: 0;
+      pointer-events: none;
+      z-index: 15;
     }
-    .rm-ftue-reticle {
-      display: inline-block;
+    .rm-ftue-ring {
+      position: absolute;
+      left: -34px;
+      top: -34px;
+      width: 68px;
+      height: 68px;
+      border-radius: 50%;
+      border: 3px solid #fde047;
+      box-shadow: 0 0 18px rgba(253, 224, 71, 0.75), inset 0 0 12px rgba(253, 224, 71, 0.45);
+      animation: rmFtueRing 1.1s ease-out infinite;
+    }
+    .rm-ftue-glyph {
+      position: absolute;
+      left: -20px;
+      top: 4px;
+      filter: drop-shadow(0 3px 4px rgba(0, 0, 0, 0.8));
+    }
+    .rm-ftue-glyph-tap {
+      animation: rmFtueTap 1.1s ease-in-out infinite;
+    }
+    .rm-ftue-glyph-click {
+      left: -17px;
+      top: -17px;
       animation: rmReticleBob 1.5s ease-in-out infinite;
+    }
+    .rm-ftue-glyph-pull {
+      left: -19px;
+      top: 26px;
+      animation: rmPullUp 1.3s ease-in-out infinite;
+    }
+    .rm-slam-prompt {
+      position: absolute;
+      width: 0;
+      height: 0;
+      pointer-events: none;
+      z-index: 16;
+    }
+    .rm-slam-ring {
+      position: absolute;
+      left: -40px;
+      top: -40px;
+      width: 80px;
+      height: 80px;
+      border-radius: 50%;
+      border: 3px solid #22d3ee;
+      box-shadow: 0 0 20px rgba(34, 211, 238, 0.8);
+      animation: rmFtueRing 0.8s ease-out infinite;
+    }
+    .rm-slam-text {
+      position: absolute;
+      left: 0;
+      top: 44px;
+      transform: translateX(-50%);
+      white-space: nowrap;
+      border-color: #22d3ee;
+      color: #a5f3fc;
+      font-weight: 900;
+      animation: rmSlamBob 0.8s ease-in-out infinite;
+    }
+    @keyframes rmSlamBob {
+      0%, 100% { transform: translateX(-50%) scale(1); }
+      50% { transform: translateX(-50%) scale(1.08); }
+    }
+    @keyframes rmFtueRing {
+      0% { transform: scale(0.7); opacity: 1; }
+      100% { transform: scale(1.35); opacity: 0; }
+    }
+    @keyframes rmFtueTap {
+      0%, 100% { transform: translateY(10px); }
+      45% { transform: translateY(0px) scale(0.92); }
     }
     @keyframes rmReticleBob {
       0%, 100% { transform: translateY(0px); opacity: 0.95; }
@@ -534,9 +605,9 @@ export function injectGameStyles(): void {
     .rm-floating-brand.fading {
       opacity: 0;
     }
-    @keyframes rmPull {
+    @keyframes rmPullUp {
       0%, 100% { transform: translateY(0px); opacity: 0.95; }
-      50% { transform: translateY(28px); opacity: 0.65; }
+      50% { transform: translateY(-28px); opacity: 0.65; }
     }
     .rm-title-overlay {
       position: absolute;

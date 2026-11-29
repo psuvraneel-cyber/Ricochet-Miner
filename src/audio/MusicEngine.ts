@@ -369,7 +369,10 @@ export class MusicEngine {
   private bossActive = false;
 
   private readonly trackUrls = new Map<string, string>();
+  // Lazy, single-track BGM cache: only the active biome's track is ever decoded & retained
+  // (decoding all 4 stems up-front cost ~121 MB of PCM on mobile at 48 kHz).
   private readonly trackBuffers = new Map<string, AudioBuffer>();
+  private readonly trackLoads = new Map<string, Promise<AudioBuffer | null>>();
   private customBuffer: AudioBuffer | null = null;
   private customLoadStarted = false;
   private activeCustomDecks = new Set<CustomDeckHandle>();
@@ -394,7 +397,7 @@ export class MusicEngine {
 
     if (this.trackUrls.size > 0 && !this.customLoadStarted) {
       this.customLoadStarted = true;
-      void this.preloadAllTracks();
+      void this.ensureTrackForBiome(this.pendingBiomeIndex);
     }
   }
 
@@ -479,47 +482,71 @@ export class MusicEngine {
     this.melodyPanLeft = this.createStaticPan(melodyBus, -0.28);
   }
 
-  private async preloadAllTracks(): Promise<void> {
-    if (!this.ctx || typeof fetch !== 'function' || typeof this.ctx.decodeAudioData !== 'function') {
-      return;
-    }
+  /** Track key a biome should play, resolved against available URLs (not decoded buffers). */
+  resolveTrackKeyForBiome(biomeIndex: number): string | null {
+    if (this.trackUrls.size === 0) return null;
+    const specific = `bgm_biome_${biomeIndex + 1}`;
+    if (this.trackUrls.has(specific)) return specific;
+    const tierKey = biomeIndex <= 1 ? 'bgm_surface' : biomeIndex <= 3 ? 'bgm_deep' : 'bgm_void';
+    if (this.trackUrls.has(tierKey)) return tierKey;
+    const first = this.trackUrls.keys().next();
+    return first.done ? null : first.value;
+  }
+
+  private loadTrack(key: string): Promise<AudioBuffer | null> {
+    const cached = this.trackBuffers.get(key);
+    if (cached) return Promise.resolve(cached);
+    const inflight = this.trackLoads.get(key);
+    if (inflight) return inflight;
+    const url = this.trackUrls.get(key);
     const ctx = this.ctx;
-    await Promise.all(
-      Array.from(this.trackUrls.entries()).map(async ([key, url]) => {
-        try {
-          const res = await fetch(url);
-          if (!res.ok) return;
-          const arr = await res.arrayBuffer();
-          const buf = await ctx.decodeAudioData(arr);
-          this.trackBuffers.set(key, buf);
-        } catch {
-          // Graceful procedural fallback if custom track fails decode
-        }
-      })
-    );
-    this.activeBiomeIndex = this.pendingBiomeIndex;
-    const resolved = this.resolveBufferForBiome(this.pendingBiomeIndex);
-    if (resolved && !this.customBuffer) {
-      this.setCustomTrackBuffer(resolved.buffer, resolved.key);
+    if (!url || !ctx || typeof fetch !== 'function' || typeof ctx.decodeAudioData !== 'function') {
+      return Promise.resolve(null);
+    }
+    const p = (async () => {
+      try {
+        const res = await fetch(url);
+        if (!res.ok) return null;
+        const arr = await res.arrayBuffer();
+        const buf = await ctx.decodeAudioData(arr);
+        this.trackBuffers.set(key, buf);
+        return buf;
+      } catch {
+        // Graceful procedural fallback if the track fails to fetch/decode
+        return null;
+      } finally {
+        this.trackLoads.delete(key);
+      }
+    })();
+    this.trackLoads.set(key, p);
+    return p;
+  }
+
+  /** Release every decoded BGM buffer except the one currently playing. */
+  private evictInactiveTracks(): void {
+    for (const key of Array.from(this.trackBuffers.keys())) {
+      if (key !== this.activeTrackKey) this.trackBuffers.delete(key);
     }
   }
 
-  private resolveBufferForBiome(biomeIndex: number): { key: string; buffer: AudioBuffer } | null {
-    if (this.trackBuffers.size === 0) return null;
-    const specific = `bgm_biome_${biomeIndex + 1}`;
-    if (this.trackBuffers.has(specific)) {
-      return { key: specific, buffer: this.trackBuffers.get(specific)! };
+  private async ensureTrackForBiome(biomeIndex: number): Promise<void> {
+    const key = this.resolveTrackKeyForBiome(biomeIndex);
+    if (!key) return;
+    const buf = await this.loadTrack(key);
+    if (!buf) return;
+    // Player may have moved on while this track was decoding
+    if (this.resolveTrackKeyForBiome(this.pendingBiomeIndex) !== key) {
+      this.trackBuffers.delete(key);
+      return;
     }
-    const tierKey =
-      biomeIndex <= 1 ? 'bgm_surface' : biomeIndex <= 3 ? 'bgm_deep' : 'bgm_void';
-    if (this.trackBuffers.has(tierKey)) {
-      return { key: tierKey, buffer: this.trackBuffers.get(tierKey)! };
+    if (key === this.activeTrackKey && this.customBuffer === buf) return;
+    if (!this.customBuffer) {
+      this.activeBiomeIndex = this.pendingBiomeIndex;
+      this.setCustomTrackBuffer(buf, key);
+    } else {
+      this.crossfadeToTrack(buf, key, BIOME_CROSSFADE_S);
     }
-    const first = this.trackBuffers.entries().next();
-    if (!first.done) {
-      return { key: first.value[0], buffer: first.value[1] };
-    }
-    return null;
+    this.evictInactiveTracks();
   }
 
   async loadCustomTrack(url: string): Promise<boolean> {
@@ -563,10 +590,10 @@ export class MusicEngine {
     if (!this.running) {
       this.activeBiomeIndex = clamped;
     }
-    if (this.customBuffer && this.trackBuffers.size > 1) {
-      const resolved = this.resolveBufferForBiome(clamped);
-      if (resolved && resolved.key !== this.activeTrackKey) {
-        this.crossfadeToTrack(resolved.buffer, resolved.key, BIOME_CROSSFADE_S);
+    if (this.ctx && this.trackUrls.size > 0) {
+      const key = this.resolveTrackKeyForBiome(clamped);
+      if (key && key !== this.activeTrackKey) {
+        void this.ensureTrackForBiome(clamped);
       }
     }
   }
