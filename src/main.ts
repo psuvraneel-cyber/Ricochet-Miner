@@ -4,6 +4,7 @@ import {
   ASCENSION_CONFIG,
   BIOMES,
   PHYSICS_CONFIG,
+  RETENTION_CONFIG,
   SKILL_CONFIG,
   UPGRADES,
   getMuzzlePosition,
@@ -41,7 +42,7 @@ import { QuickUpgradeBar } from './ui/QuickUpgradeBar';
 import { EconomySystem } from './systems/EconomySystem';
 import { MonetizationSystem } from './systems/MonetizationSystem';
 import { ProgressionSystem } from './systems/ProgressionSystem';
-import { RetentionSystem } from './systems/RetentionSystem';
+import { RetentionSystem, formatCountdown, msUntilNextUtcDay } from './systems/RetentionSystem';
 import { SkinSystem } from './systems/SkinSystem';
 import { AchievementsModal } from './ui/AchievementsModal';
 import { AscensionVictoryModal } from './ui/AscensionVictoryModal';
@@ -55,6 +56,7 @@ import { SettingsModal } from './ui/SettingsModal';
 import { ShopOverlay } from './ui/ShopOverlay';
 import { TitleOverlay } from './ui/TitleOverlay';
 import { injectGameStyles } from './ui/styles';
+import { UI_ICONS } from './ui/uiAssets';
 import { formatCompact } from './utils/format';
 import { BiomeTheme } from './world/BiomeTheme';
 import type { BlockEntity, CoinDrop, CompanionDroneState, Orb } from './world/Entities';
@@ -114,6 +116,10 @@ class RicochetMinerApp {
   private frenzyPillText = '';
   private quickDock!: QuickUpgradeBar;
   private quickDockKey = '';
+  private goldRushArmed = false;
+  private isGoldRushRun = false;
+  /** Cloud save that arrived late (SDK init after timeout) and is ahead: adopted at next shaft reset. */
+  private pendingCloudSave: SaveData | null = null;
   private cloudSaves = new CloudSaveQueue(
     (json) => PlatformSDK.saveCloudData(json),
     (err) => recordCrash('rejection', err)
@@ -246,6 +252,9 @@ class RicochetMinerApp {
 
   async boot(): Promise<void> {
     await PlatformSDK.init();
+    PlatformSDK.onLateReady(() => {
+      void this.onSdkLateReady();
+    });
     PlatformSDK.loadingStart();
     const nowMs = PlatformSDK.getServerTimeMs();
     const localSave = this.saveManager.loadLocal(nowMs);
@@ -381,9 +390,11 @@ class RicochetMinerApp {
         this.save.totalCoinsEarned += payout;
         this.persistSave();
         this.resumeToAiming();
+        this.maybeAutoOpenDailyLogin();
       });
     } else {
       PlatformSDK.gameplayStart();
+      this.maybeAutoOpenDailyLogin();
     }
   }
 
@@ -508,22 +519,12 @@ class RicochetMinerApp {
           },
           () => this.resumeToAiming()
         );
-      },
-      onOpenDailyLogin: () => {
-        PlatformSDK.gameplayStop();
-        this.stateMachine.transition('SHOP');
-        this.audio.playModalOpen();
-        this.retentionModals.showDailyLogin(
-          this.save,
-          () => {
-            if (this.retention.claimDailyLoginReward(this.save, PlatformSDK.getServerTimeMs())) {
-              this.audio.playUpgrade();
-              this.persistSave();
-            }
-          },
-          () => this.resumeToAiming()
+        this.retentionModals.appendNote(
+          i18n.t('resets_in_fmt').replace('{t}', formatCountdown(msUntilNextUtcDay(PlatformSDK.getServerTimeMs())))
         );
       },
+      onOpenDailyLogin: () => this.openDailyLogin(),
+      onGoldRush: () => this.toggleGoldRush(),
       onOpenElevator: () => {
         PlatformSDK.gameplayStop();
         this.stateMachine.transition('SHOP');
@@ -749,7 +750,7 @@ class RicochetMinerApp {
         const cx = block.x + block.width * 0.5;
         const cy = block.y + block.height * 0.5;
         this.lastProgressRunS = this.runElapsedS;
-        const payout = this.frenzyTimerS > 0 ? coins * 2 : coins;
+        const payout = coins * this.getPayoutMultiplier();
         this.runCoins += payout;
         this.runBlocksSmashed += 1;
         this.save.coins += payout;
@@ -890,7 +891,7 @@ class RicochetMinerApp {
         this.audio.playBumper(orb.comboCount, cx);
         this.save.stats.bumpersHit += 1;
         this.retention.recordQuestProgress(this.save, 'bumpersHit', 1);
-        const bumperPayout = this.frenzyTimerS > 0 ? coins * 2 : coins;
+        const bumperPayout = coins * this.getPayoutMultiplier();
         this.runCoins += bumperPayout;
         this.save.coins += bumperPayout;
         this.save.totalCoinsEarned += bumperPayout;
@@ -995,6 +996,121 @@ class RicochetMinerApp {
     const sx = layout.shaftX + lead.x * layout.scale;
     const sy = layout.topOffsetPx + (lead.y - this.cameraY) * layout.scale;
     this.hud.updateSlamPrompt(true, sx, Math.min(layout.cssHeight - 120, Math.max(layout.topOffsetPx + 40, sy)));
+  }
+
+  private getPayoutMultiplier(): number {
+    return (this.frenzyTimerS > 0 ? 2 : 1) * (this.isGoldRushRun ? RETENTION_CONFIG.GOLD_RUSH_COIN_MULT : 1);
+  }
+
+  /** "Come back tomorrow" lines on the Run Summary. */
+  private buildRetentionLines(): Array<{ text: string; iconUrl?: string; actionLabel?: string; onAction?: () => void }> {
+    if (this.save.runsCompleted < 1) return [];
+    const lines: Array<{ text: string; iconUrl?: string; actionLabel?: string; onAction?: () => void }> = [];
+    if (!this.save.loginStreak.claimedToday) {
+      lines.push({
+        text: i18n.t('daily_ready'),
+        iconUrl: UI_ICONS.chest,
+        actionLabel: i18n.t('claim'),
+        onAction: () => this.openDailyLogin(() => {
+          this.resetShaft();
+          this.resumeToAiming();
+        }),
+      });
+    } else {
+      const tomorrow = this.retention.getTomorrowLoginReward(this.save);
+      lines.push({
+        text: i18n
+          .t('tomorrow_fmt')
+          .replace('{d}', String(tomorrow.day))
+          .replace('{reward}', i18n.t(tomorrow.labelKey as TranslationKey)),
+        iconUrl: UI_ICONS.chest,
+      });
+    }
+    const haul = this.retention.getOfflineHaulEstimate(this.save);
+    if (haul > 0) {
+      lines.push({ text: i18n.t('away_haul_fmt').replace('{n}', formatCompact(haul)), iconUrl: UI_ICONS.droneBadge });
+    }
+    return lines;
+  }
+
+  private openDailyLogin(onDone?: () => void): void {
+    PlatformSDK.gameplayStop();
+    this.stateMachine.transition('SHOP');
+    this.audio.playModalOpen();
+    this.retentionModals.showDailyLogin(
+      this.save,
+      () => {
+        if (this.retention.claimDailyLoginReward(this.save, PlatformSDK.getServerTimeMs())) {
+          this.audio.playUpgrade();
+          this.persistSave();
+        }
+      },
+      () => (onDone ? onDone() : this.resumeToAiming())
+    );
+    if (this.save.loginStreak.claimedToday) {
+      const tomorrow = this.retention.getTomorrowLoginReward(this.save);
+      this.retentionModals.appendNote(
+        i18n.t('tomorrow_fmt').replace('{d}', String(tomorrow.day)).replace('{reward}', i18n.t(tomorrow.labelKey as TranslationKey))
+      );
+    }
+  }
+
+  /** Returning players see today's streak reward immediately instead of hunting for the button. */
+  private maybeAutoOpenDailyLogin(): void {
+    if (this.save.runsCompleted < 1 || this.save.loginStreak.claimedToday) return;
+    if (this.stateMachine.state !== 'AIMING') return;
+    this.openDailyLogin();
+  }
+
+  private toggleGoldRush(): void {
+    const nowMs = PlatformSDK.getServerTimeMs();
+    if (this.stateMachine.state !== 'AIMING') return;
+    if (!this.retention.isGoldRushAvailable(this.save, nowMs)) {
+      this.audio.playError();
+      this.hud.showToast(i18n.t('gold_rush_in_fmt').replace('{t}', formatCountdown(msUntilNextUtcDay(nowMs))));
+      return;
+    }
+    this.goldRushArmed = !this.goldRushArmed;
+    this.audio.playClick();
+    this.resetShaft();
+    if (this.goldRushArmed) this.hud.showToast(i18n.t('gold_rush_armed'), 2200);
+  }
+
+  /** Replace the in-memory save (late cloud recovery) and re-sync dependent state. */
+  private adoptSave(next: SaveData): void {
+    const nowMs = PlatformSDK.getServerTimeMs();
+    this.save = next;
+    if (this.economy.isDroneUnlocked(this.save)) this.save.droneAnnounced = true;
+    this.retention.refreshDailyQuestsIfNeeded(this.save, nowMs);
+    this.retention.syncLoginStreakState(this.save, nowMs);
+    this.audio.setUserMuted(this.save.settings.muted);
+    this.audio.setSfxMuted(this.save.settings.sfxMuted);
+    this.audio.setMusicVolume(this.save.settings.musicVolume ?? (this.save.settings.musicMuted ? 'off' : 'high'));
+    this.ftue.setAimMode(this.save.settings.aimMode);
+    this.ftue.setVisible(!this.save.ftueDone && this.stateMachine.state === 'AIMING');
+  }
+
+  /** The portal SDK came up after the boot timeout: merge the cloud save and resume cloud sync. */
+  private async onSdkLateReady(): Promise<void> {
+    const nowMs = PlatformSDK.getServerTimeMs();
+    let cloud: SaveData | null = null;
+    try {
+      const raw = await PlatformSDK.loadCloudData();
+      cloud = raw ? parseAndMigrateSave(raw, nowMs) : null;
+    } catch (err) {
+      recordCrash('rejection', err);
+    }
+    if (cloud && resolveSaveConflict(this.save, cloud) === cloud) {
+      if (this.stateMachine.state === 'AIMING' || this.stateMachine.state === 'TITLE') {
+        this.adoptSave(cloud);
+        this.resetShaft();
+      } else {
+        this.pendingCloudSave = cloud;
+      }
+    } else {
+      // Local progress is ahead (or no cloud save yet): push it now that cloud sync works
+      this.persistSave();
+    }
   }
 
   private registerFrenzyHit(): void {
@@ -1247,7 +1363,13 @@ class RicochetMinerApp {
     this.floatingText.clear();
     this.juice.clear();
 
+    if (this.pendingCloudSave) {
+      const cloud = this.pendingCloudSave;
+      this.pendingCloudSave = null;
+      if (resolveSaveConflict(this.save, cloud) === cloud) this.adoptSave(cloud);
+    }
     const firstRun = this.save.runsCompleted === 0;
+    const goldRush = this.goldRushArmed;
     this.generator.reset({
       baseRowOffset: this.progression.getBaseRowOffset(this.save),
       luckLevel: this.save.upgrades.luck,
@@ -1256,8 +1378,13 @@ class RicochetMinerApp {
       ascensionTier: this.save.ascensionTier,
       // Fresh layout every run (was a constant seed: every Quarry run was identical);
       // the hand-built TNT starter cluster only appears on the very first run.
-      seed: firstRun ? undefined : shaftSeedForRun(this.save.runsCompleted),
-      ftueCluster: firstRun,
+      seed: goldRush
+        ? this.retention.goldRushSeed(PlatformSDK.getServerTimeMs())
+        : firstRun
+        ? undefined
+        : shaftSeedForRun(this.save.runsCompleted),
+      ftueCluster: firstRun && !goldRush,
+      oreBoost: goldRush ? RETENTION_CONFIG.GOLD_RUSH_ORE_BOOST : 0,
     });
     this.generator.ensureChunksUpToRow(24, this.entities);
     this.renderer.prefetchForBiome(this.progression.getSelectedBiome(this.save).index, this.save.equippedSkin);
@@ -1273,6 +1400,13 @@ class RicochetMinerApp {
     this.stateMachine.transition('RUNNING');
     this.loop.setSpeedMultiplier(this.userSpeedMult);
     this.lastProgressRunS = 0;
+    this.isGoldRushRun = this.goldRushArmed;
+    if (this.goldRushArmed) {
+      this.goldRushArmed = false;
+      this.retention.markGoldRushPlayed(this.save, PlatformSDK.getServerTimeMs());
+      this.persistSave();
+      this.floatingText.spawn(PHYSICS_CONFIG.SHAFT_WIDTH * 0.5, 200, i18n.t('gold_rush_armed'), '#fde047', 1.4);
+    }
     this.frenzyTimerS = 0;
     this.frenzyCooldownS = 0;
     this.frenzyHitTimes.length = 0;
@@ -1620,6 +1754,8 @@ class RicochetMinerApp {
   }
 
   private finishRun(): void {
+    const wasGoldRush = this.isGoldRushRun;
+    this.isGoldRushRun = false;
     this.loop.setSpeedMultiplier(1);
     PlatformSDK.gameplayStop();
     if (this.save.runsCompleted === 0 && this.runCoins < FIRST_RUN_PAYOUT_FLOOR) {
@@ -1639,8 +1775,11 @@ class RicochetMinerApp {
     if (this.save.recentRunEarnings.length > 3) {
       this.save.recentRunEarnings.shift();
     }
-    const mins = Math.max(0.25, this.runElapsedS / 60);
-    this.save.recentRunCoinsPerMin = Math.max(40, Math.round(this.runCoins / mins));
+    if (!wasGoldRush) {
+      // A 3x Gold Rush run must not inflate the offline Auto-Drill rate
+      const mins = Math.max(0.25, this.runElapsedS / 60);
+      this.save.recentRunCoinsPerMin = Math.max(40, Math.round(this.runCoins / mins));
+    }
     this.save.lastActiveTimestamp = PlatformSDK.getServerTimeMs();
 
     this.progression.checkMasteryFeats(this.save, {
@@ -1718,6 +1857,7 @@ class RicochetMinerApp {
         onRelaunch: () => this.prepareNextRun(),
         onOpenShop: () => this.openShop(),
         nextGoal: computeNextGoal(this.save, this.economy),
+        retention: this.buildRetentionLines(),
         quick: {
           getChips: () => pickQuickUpgrades(this.save, this.economy),
           onBuy: (id) => this.quickBuy(id),
@@ -2193,6 +2333,14 @@ class RicochetMinerApp {
       activePerks: this.artifacts.getActiveEntries(),
       playerName: this.playerName,
       supportsLeaderboard: PlatformSDK.supportsLeaderboards(),
+      goldRush:
+        this.save.runsCompleted >= 1 && this.stateMachine.state !== 'RUNNING'
+          ? {
+              available: this.retention.isGoldRushAvailable(this.save, PlatformSDK.getServerTimeMs()),
+              armed: this.goldRushArmed,
+              countdown: formatCountdown(msUntilNextUtcDay(PlatformSDK.getServerTimeMs())),
+            }
+          : null,
     });
 
     this.updateSlamCoach();

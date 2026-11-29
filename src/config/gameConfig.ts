@@ -695,13 +695,17 @@ export const SKINS: readonly SkinSpec[] = [
 ];
 
 export const RETENTION_CONFIG = {
-  OFFLINE_UNLOCK_RUNS: 3,
+  // v1.1: every returning player gets an overnight haul (was: 3 runs, 4h cap, 15min minimum)
+  OFFLINE_UNLOCK_RUNS: 1,
   OFFLINE_RATE_FRACTION: 0.15,
-  OFFLINE_MAX_HOURS: 4,
-  OFFLINE_MIN_MINUTES: 15,
+  OFFLINE_MAX_HOURS: 10,
+  OFFLINE_MIN_MINUTES: 10,
+  /** Offline haul never exceeds this share of lifetime earnings (min OFFLINE_HAUL_FLOOR) to avoid inflation. */
+  OFFLINE_MAX_LIFETIME_FRACTION: 0.5,
+  OFFLINE_HAUL_FLOOR: 300,
   LOGIN_REWARDS: [
     { day: 1, type: 'coins', amount: 300, labelKey: 'reward_300_coins' },
-    { day: 2, type: 'free_damage', amount: 1, labelKey: 'reward_free_damage' },
+    { day: 2, type: 'free_damage', amount: 1, bonusCoins: 500, labelKey: 'reward_day2_bundle' },
     { day: 3, type: 'shards', amount: 5, labelKey: 'reward_5_shards' },
     { day: 4, type: 'coins', amount: 1500, labelKey: 'reward_1500_coins' },
     { day: 5, type: 'overdrive_pass', amount: 3, labelKey: 'reward_overdrive_pass' },
@@ -717,6 +721,9 @@ export const RETENTION_CONFIG = {
   ],
   DAILY_MEGA_CHEST_COINS: 1000,
   DAILY_MEGA_CHEST_SHARDS: 5,
+  /** Daily Gold Rush: one ore-rich, day-seeded shaft per UTC day with boosted payouts. */
+  GOLD_RUSH_COIN_MULT: 3,
+  GOLD_RUSH_ORE_BOOST: 0.3,
 } as const;
 
 export function getMuzzlePosition(

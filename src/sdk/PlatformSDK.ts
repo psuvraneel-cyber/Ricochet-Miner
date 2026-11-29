@@ -60,6 +60,7 @@ export class PlatformSDKManager {
   private activeBannerIds = new Set<string>();
   private adListeners = new Set<(available: boolean) => void>();
   private platformMuteListeners = new Set<(muted: boolean) => void>();
+  private lateReadyListeners = new Set<() => void>();
   private adapterMuteUnsub: (() => void) | null = null;
   private playstate: ActivePlaystate = 'IDLE';
   private lifecycle: AdLifecycleCallbacks = {
@@ -236,8 +237,9 @@ export class PlatformSDKManager {
     this.initPromise = (async () => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
+        const adapterInit = this.adapter.init();
         const result = await Promise.race<'ok' | 'timeout'>([
-          this.adapter.init().then(() => 'ok' as const),
+          adapterInit.then(() => 'ok' as const),
           new Promise<'timeout'>((resolve) => {
             timer = setTimeout(() => resolve('timeout'), timeoutMs);
           }),
@@ -245,6 +247,7 @@ export class PlatformSDKManager {
         if (result === 'timeout') {
           console.warn(`[PlatformSDK] ${this.adapter.name} init timed out after ${timeoutMs}ms; activating offline fallback.`);
           this.fallbackToOffline = true;
+          this.watchLateInit(adapterInit);
         } else if (this.adapter.isDisabled?.()) {
           this.fallbackToOffline = true;
         }
@@ -261,6 +264,46 @@ export class PlatformSDKManager {
     })();
 
     return this.initPromise;
+  }
+
+  /**
+   * A slow network can make the portal SDK finish *after* the boot timeout. Instead of staying
+   * offline for the whole session (no cloud save, no ads), recover once it actually resolves.
+   */
+  private watchLateInit(pendingInit: Promise<void>): void {
+    const adapter = this.adapter;
+    pendingInit
+      .then(async () => {
+        if (this.adapter !== adapter || !this.fallbackToOffline || adapter.isDisabled?.()) return;
+        this.fallbackToOffline = false;
+        this.emitPlatformMuteChanged();
+        // The game may already be mid-session: report the lifecycle the portal missed
+        try {
+          adapter.loadingStop();
+          if (this.playstate === 'GAMEPLAY') adapter.gameplayStart();
+        } catch {
+          // ignore
+        }
+        await this.refreshAdAvailability();
+        for (const cb of this.lateReadyListeners) {
+          try {
+            cb();
+          } catch {
+            // ignore listener failure
+          }
+        }
+      })
+      .catch(() => {
+        // Still unavailable: keep the offline fallback
+      });
+  }
+
+  /** Called once if the SDK becomes available after the init timeout fell back to offline. */
+  onLateReady(cb: () => void): () => void {
+    this.lateReadyListeners.add(cb);
+    return () => {
+      this.lateReadyListeners.delete(cb);
+    };
   }
 
   async refreshAdAvailability(): Promise<boolean> {

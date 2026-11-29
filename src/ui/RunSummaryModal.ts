@@ -24,6 +24,8 @@ export interface RunSummaryOptions {
   onOpenShop: () => void;
   onDoubleAd: () => void;
   onExtraLaunchAd: () => void;
+  /** "Come back tomorrow" hooks: daily reward / tomorrow preview / offline haul teaser. */
+  retention?: Array<{ text: string; iconUrl?: string; actionLabel?: string; onAction?: () => void }>;
   /** Concrete "one more run" goal shown under the stats. */
   nextGoal?: NextGoal;
   /** One-tap upgrades shown right above Launch Again (no shop round-trip). */
@@ -145,9 +147,47 @@ export class RunSummaryModal {
       opts.onOpenShop();
     });
     this.mountNextGoal(opts.nextGoal);
+    this.mountRetention(opts.retention);
     this.mountQuickUpgrades(opts);
     this.backdrop.querySelector('[data-act="double"]')?.addEventListener('click', opts.onDoubleAd);
     this.backdrop.querySelector('[data-act="extra"]')?.addEventListener('click', opts.onExtraLaunchAd);
+  }
+
+  private mountRetention(lines: RunSummaryOptions['retention']): void {
+    const relaunch = this.backdrop.querySelector('[data-act="relaunch"]');
+    const buttonsRow = relaunch?.parentElement;
+    if (!lines || lines.length === 0 || !buttonsRow?.parentElement) return;
+    const strip = document.createElement('div');
+    strip.className = 'rm-retention-strip';
+    for (const line of lines) {
+      const row = document.createElement('div');
+      row.className = 'rm-retention-line';
+      if (line.iconUrl) {
+        const img = document.createElement('img');
+        img.src = line.iconUrl;
+        img.alt = '';
+        row.appendChild(img);
+      }
+      const text = document.createElement('span');
+      text.textContent = line.text;
+      row.appendChild(text);
+      if (line.actionLabel && line.onAction) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'rm-btn rm-btn-gold';
+        btn.dataset.act = 'retention-action';
+        btn.textContent = line.actionLabel;
+        const cb = line.onAction;
+        btn.addEventListener('click', () => {
+          this.hide();
+          cb();
+        });
+        row.appendChild(btn);
+      }
+      strip.appendChild(row);
+    }
+    // Last thing before the action buttons
+    buttonsRow.parentElement.insertBefore(strip, buttonsRow);
   }
 
   private mountNextGoal(goal: NextGoal | undefined): void {

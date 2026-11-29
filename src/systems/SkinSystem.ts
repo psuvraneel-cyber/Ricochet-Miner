@@ -1,4 +1,4 @@
-import { SKINS, type SkinSpec } from '../config/gameConfig';
+import { BIOMES, SKINS, type SkinSpec } from '../config/gameConfig';
 import type { SaveData } from '../sdk/SaveManager';
 
 export class SkinSystem {
@@ -29,6 +29,25 @@ export class SkinSystem {
       }
     }
     return newlyUnlocked;
+  }
+
+  /** Progress toward a locked skin's unlock condition (null when unlocked / no measurable goal). */
+  getUnlockProgress(save: SaveData, skin: SkinSpec): { progress: number; current: number; target: number; unit: 'm' | 'stat' | 'coins' } | null {
+    if (save.unlockedSkins.includes(skin.id)) return null;
+    if (skin.category === 'mastery' && skin.masteryStat && typeof skin.masteryTarget === 'number') {
+      const cur = save.stats[skin.masteryStat] ?? 0;
+      return { progress: cur / skin.masteryTarget, current: cur, target: skin.masteryTarget, unit: 'stat' };
+    }
+    if (skin.category === 'milestone' && typeof skin.unlockBiomeIndex === 'number') {
+      const depth = BIOMES[skin.unlockBiomeIndex]?.startDepthM ?? 0;
+      if (depth <= 0) return null;
+      const cur = Math.floor(save.maxDepthMeters);
+      return { progress: cur / depth, current: cur, target: depth, unit: 'm' };
+    }
+    if (skin.coinCost) {
+      return { progress: save.coins / skin.coinCost, current: Math.floor(save.coins), target: skin.coinCost, unit: 'coins' };
+    }
+    return null;
   }
 
   equipSkin(save: SaveData, skinId: string): boolean {

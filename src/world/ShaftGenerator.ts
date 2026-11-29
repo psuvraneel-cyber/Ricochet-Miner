@@ -21,6 +21,8 @@ export interface ShaftGeneratorOptions {
   seed?: number;
   /** Spawn the guaranteed TNT/gold starter cluster below the turret (default true). */
   ftueCluster?: boolean;
+  /** Extra probability band converted to ore in procedural rows (Daily Gold Rush). */
+  oreBoost?: number;
 }
 
 export class ShaftGenerator {
@@ -158,7 +160,7 @@ export class ShaftGenerator {
           spawnedPortalInRow = true;
           this.spawnPortalPair(col, row, depthMeters, biome.index, entities);
           continue;
-        } else if (roll < tntChance + bumperChance + 0.36) {
+        } else if (roll < tntChance + bumperChance + 0.36 + (this.options.oreBoost ?? 0)) {
           kind = 'ore';
         } else if (depthMeters >= 60 && roll < tntChance + bumperChance + 0.54) {
           kind = 'granite';

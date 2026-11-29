@@ -77,6 +77,8 @@ export interface SaveData {
   magPulseUses: number;
   /** One-time "DRONE ONLINE!" announcement shown. */
   droneAnnounced: boolean;
+  /** UTC day key of the last Daily Gold Rush played ('' = never). */
+  goldRushDateKey: string;
   lastActiveTimestamp: number;
 }
 
@@ -145,6 +147,7 @@ export function createDefaultSave(nowMs: number = Date.now()): SaveData {
     ftueDone: false,
     magPulseUses: 0,
     droneAnnounced: false,
+    goldRushDateKey: '',
     lastActiveTimestamp: nowMs,
   };
 }
@@ -225,6 +228,13 @@ export function resolveSaveConflict(localSave: SaveData, cloudSave: SaveData | n
   if (!cloudSave) return localSave;
   if (cloudSave.totalCoinsEarned > localSave.totalCoinsEarned) return cloudSave;
   if (localSave.totalCoinsEarned > cloudSave.totalCoinsEarned) return localSave;
+  // Same earnings: prefer real progression before falling back to recency
+  if (cloudSave.unlockedBiomeIndex !== localSave.unlockedBiomeIndex) {
+    return cloudSave.unlockedBiomeIndex > localSave.unlockedBiomeIndex ? cloudSave : localSave;
+  }
+  if (cloudSave.maxDepthMeters !== localSave.maxDepthMeters) {
+    return cloudSave.maxDepthMeters > localSave.maxDepthMeters ? cloudSave : localSave;
+  }
   return cloudSave.saveTimestamp > localSave.saveTimestamp ? cloudSave : localSave;
 }
 

@@ -21,6 +21,7 @@ export interface HUDCallbacks {
   onMagPulse: () => void;
   onOverclock: () => void;
   onOpenLeaderboard?: () => void;
+  onGoldRush?: () => void;
 }
 
 const FULL_SHAFT_STAR_SVG = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none"><path d="M12 2l2.6 5.5 6 .8-4.4 4.2 1.1 6-5.3-2.9-5.3 2.9 1.1-6L3.4 8.3l6-.8L12 2z" fill="#fde047" stroke="#1a1310" stroke-width="2" stroke-linejoin="round"/></svg>`;
@@ -52,6 +53,9 @@ export class HUDController {
   private elevatorBtn: HTMLButtonElement;
   private toastEl: HTMLElement;
   private slamPromptEl: HTMLDivElement;
+  private goldRushBtn: HTMLButtonElement;
+  private goldRushLabelEl: HTMLSpanElement;
+  private goldRushDotEl: HTMLSpanElement;
   private slamTextEl: HTMLDivElement;
   private touchInput = false;
   private toastTimer: number | null = null;
@@ -265,6 +269,23 @@ export class HUDController {
     this.loginBtn.addEventListener('click', callbacks.onOpenDailyLogin);
     this.elevatorBtn.addEventListener('click', callbacks.onOpenElevator);
     this.leaderboardBtn.addEventListener('click', () => callbacks.onOpenLeaderboard?.());
+
+    // Daily Gold Rush (DOM-built, appended to the console)
+    this.goldRushBtn = document.createElement('button');
+    this.goldRushBtn.className = 'rm-btn rm-btn-gold';
+    this.goldRushBtn.dataset.interactive = 'true';
+    this.goldRushBtn.dataset.hud = 'goldrush';
+    this.goldRushBtn.style.display = 'none';
+    const grIcon = document.createElement('img');
+    grIcon.src = UI_ICONS.coinStack;
+    grIcon.alt = '';
+    grIcon.style.cssText = 'width:18px;height:18px;object-fit:contain;';
+    this.goldRushLabelEl = document.createElement('span');
+    this.goldRushDotEl = document.createElement('span');
+    this.goldRushDotEl.className = 'rm-dot';
+    this.goldRushBtn.append(grIcon, this.goldRushLabelEl, this.goldRushDotEl);
+    this.goldRushBtn.addEventListener('click', () => callbacks.onGoldRush?.());
+    this.arcadeConsole.appendChild(this.goldRushBtn);
     this.overdriveBtn.addEventListener('click', callbacks.onTriggerOverdriveAd);
 
     this.toastEl = document.createElement('div');
@@ -334,6 +355,8 @@ export class HUDController {
     activePerks?: Array<{ spec: ArtifactSpec; stacks: number }>;
     playerName?: string | null;
     supportsLeaderboard?: boolean;
+    /** Daily Gold Rush state: null hides the button. */
+    goldRush?: { available: boolean; armed: boolean; countdown: string } | null;
   }): void {
     this.topEl.style.display = params.isTitle ? 'none' : 'flex';
     this.bossRowEl.style.display = params.isTitle ? 'none' : 'flex';
@@ -404,6 +427,15 @@ export class HUDController {
       this.userPillEl.style.display = 'none';
     }
     this.leaderboardBtn.style.display = params.supportsLeaderboard ? 'inline-flex' : 'none';
+    const gr = params.goldRush ?? null;
+    this.goldRushBtn.style.display = gr ? 'inline-flex' : 'none';
+    if (gr) {
+      const label = gr.available || gr.armed ? i18n.t('gold_rush') : gr.countdown;
+      if (this.goldRushLabelEl.textContent !== label) this.goldRushLabelEl.textContent = label;
+      this.goldRushDotEl.style.display = gr.available && !gr.armed ? 'block' : 'none';
+      this.goldRushBtn.classList.toggle('ready', gr.armed);
+      this.goldRushBtn.style.opacity = gr.available || gr.armed ? '1' : '0.75';
+    }
 
     // Active Running Skills
     const magCd = Math.max(0, params.magPulseCooldown ?? 0);

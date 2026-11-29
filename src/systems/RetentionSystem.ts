@@ -14,7 +14,15 @@ export class RetentionSystem {
     const maxMinutes = RETENTION_CONFIG.OFFLINE_MAX_HOURS * 60;
     const clampedMinutes = Math.min(elapsedMinutes, maxMinutes);
     const ratePerMin = Math.max(10, save.recentRunCoinsPerMin) * RETENTION_CONFIG.OFFLINE_RATE_FRACTION;
-    return Math.max(1, Math.floor(clampedMinutes * ratePerMin));
+    return Math.max(1, Math.min(this.offlineHaulCap(save), Math.floor(clampedMinutes * ratePerMin)));
+  }
+
+  /** Inflation guard: early players' short runs make the per-minute rate wildly optimistic. */
+  private offlineHaulCap(save: SaveData): number {
+    return Math.max(
+      RETENTION_CONFIG.OFFLINE_HAUL_FLOOR,
+      Math.floor(save.totalCoinsEarned * RETENTION_CONFIG.OFFLINE_MAX_LIFETIME_FRACTION)
+    );
   }
 
   refreshDailyQuestsIfNeeded(save: SaveData, nowMs: number): void {
@@ -114,12 +122,46 @@ export class RetentionSystem {
     }
   }
 
+  /** Coins the Auto-Drill would bank over a full offline cap (for the "while you're away" teaser). */
+  getOfflineHaulEstimate(save: SaveData): number {
+    if (save.runsCompleted < RETENTION_CONFIG.OFFLINE_UNLOCK_RUNS) return 0;
+    const ratePerMin = Math.max(10, save.recentRunCoinsPerMin) * RETENTION_CONFIG.OFFLINE_RATE_FRACTION;
+    return Math.min(this.offlineHaulCap(save), Math.floor(RETENTION_CONFIG.OFFLINE_MAX_HOURS * 60 * ratePerMin));
+  }
+
+  /** The login reward the player will be able to claim tomorrow (after claiming today). */
+  getTomorrowLoginReward(save: SaveData): { day: number; labelKey: string } {
+    const next = save.loginStreak.day >= 7 ? 1 : save.loginStreak.day + 1;
+    const reward = RETENTION_CONFIG.LOGIN_REWARDS[next - 1];
+    return { day: next, labelKey: reward.labelKey };
+  }
+
+  isGoldRushAvailable(save: SaveData, nowMs: number): boolean {
+    return save.runsCompleted >= 1 && save.goldRushDateKey !== getUtcDayKey(nowMs);
+  }
+
+  markGoldRushPlayed(save: SaveData, nowMs: number): void {
+    save.goldRushDateKey = getUtcDayKey(nowMs);
+  }
+
+  /** Stable per-day seed so every player gets the same Daily Gold Rush shaft. */
+  goldRushSeed(nowMs: number): number {
+    const key = getUtcDayKey(nowMs);
+    let hash = 0x9e3779b9;
+    for (let i = 0; i < key.length; i++) hash = Math.imul(hash ^ key.charCodeAt(i), 2654435761) >>> 0;
+    return hash >>> 0;
+  }
+
   claimDailyLoginReward(save: SaveData, nowMs: number): boolean {
     this.syncLoginStreakState(save, nowMs);
     if (save.loginStreak.claimedToday) return false;
 
     const dayIdx = Math.max(0, Math.min(6, save.loginStreak.day - 1));
     const reward = RETENTION_CONFIG.LOGIN_REWARDS[dayIdx];
+    if ('bonusCoins' in reward && reward.bonusCoins) {
+      save.coins += reward.bonusCoins;
+      save.totalCoinsEarned += reward.bonusCoins;
+    }
     if (reward.type === 'coins') {
       save.coins += reward.amount;
       save.totalCoinsEarned += reward.amount;
@@ -139,4 +181,19 @@ export class RetentionSystem {
     save.loginStreak.claimedToday = true;
     return true;
   }
+}
+
+/** Milliseconds until the next UTC midnight (daily reset for quests, streak and Gold Rush). */
+export function msUntilNextUtcDay(nowMs: number): number {
+  const d = new Date(nowMs);
+  const next = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
+  return Math.max(0, next - nowMs);
+}
+
+export function formatCountdown(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
