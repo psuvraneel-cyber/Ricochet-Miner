@@ -75,9 +75,11 @@ describe('v1.1 Tier 2 — shaft variety', () => {
     expect(seedsWithCluster.length).toBeLessThan(8);
   });
 
-  it('places the first vault at 25m so the Relic Draft shows up early', () => {
-    const vaults = layout({ seed: 42, ftueCluster: false, rows: 30 }).filter((b) => b.kind === 'vault');
-    expect(vaults.some((v) => v.depthMeters >= 25 && v.depthMeters < 27.5)).toBe(true);
+  it('places vaults every 50m starting at 50m (the first Relic Draft has to be earned)', () => {
+    const vaults = layout({ seed: 42, ftueCluster: false, rows: 44 }).filter((b) => b.kind === 'vault');
+    expect(vaults.some((v) => v.depthMeters < 50)).toBe(false);
+    expect(vaults.some((v) => v.depthMeters >= 50 && v.depthMeters < 52.5)).toBe(true);
+    expect(vaults.some((v) => v.depthMeters >= 100 && v.depthMeters < 102.5)).toBe(true);
   });
 
   it('scales Biome-1 boss cores to 60% HP and clamps old saved HP to the new max', () => {

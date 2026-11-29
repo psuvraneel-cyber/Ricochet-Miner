@@ -138,7 +138,7 @@ export const PHYSICS_CONFIG = {
   MIN_ORB_SPEED: 420,
   WALL_BOUNCE_COST: 0.5,
   BLOCK_BOUNCE_COST: 1,
-  CLEAVE_RATIO: 2,
+  CLEAVE_RATIO: 3.5,
   BUMPER_MAX_HITS: 5,
   BUMPER_BOUNCE_BONUS: 2,
   BUMPER_BONUS_CAP_PER_ORB: 6,
@@ -221,12 +221,28 @@ export const SKILL_CONFIG = {
   DRONE_FREE_UNLOCK_DEPTH_M: 75,
 } as const;
 
+/**
+ * v1.2.1: ordinary shaft blocks get tougher with depth so a blade doesn't one-shot everything after
+ * a few runs. Surface blocks are untouched (Run 1 / Shot-1 TNT chain unchanged); the multiplier
+ * ramps from 1x at BLOCK_HP_RAMP_START_M to BLOCK_HP_MULT at BLOCK_HP_RAMP_END_M. Boss cores and
+ * boss shards keep their own tuning.
+ */
+export const BLOCK_HP_MULT = 3.2;
+export const BLOCK_HP_RAMP_START_M = 10;
+export const BLOCK_HP_RAMP_END_M = 70;
+
+export function blockHpDepthMult(depthMeters: number): number {
+  const t = (depthMeters - BLOCK_HP_RAMP_START_M) / (BLOCK_HP_RAMP_END_M - BLOCK_HP_RAMP_START_M);
+  return 1 + (BLOCK_HP_MULT - 1) * Math.max(0, Math.min(1, t));
+}
 export const TNT_BASE_RADIUS_TILES = 2.5;
 export const TNT_DAMAGE_MULT = 3.5;
 export const LASER_DAMAGE_MULT = 2.5;
 export const VAULT_INTERVAL_METERS = 50;
-/** First vault (Relic Draft) arrives early so the perk loop shows up inside minute 1. */
-export const FIRST_VAULT_DEPTH_M = 25;
+/** First vault depth (same as the interval: the first Relic Draft has to be earned by reaching 50m). */
+export const FIRST_VAULT_DEPTH_M = 50;
+/** Only the first vault broken in a run opens a Relic Draft; later vaults just pay out. */
+export const MAX_VAULT_DRAFTS_PER_RUN = 1;
 /** Per-biome Boss Gate core HP scale: Biome 1's gate lands before the 5-6 min churn cliff. */
 export const BOSS_CORE_HP_SCALE_BY_BIOME: readonly number[] = [0.6, 1, 1, 1, 1, 1];
 export const PRESTIGE_UNLOCK_DEPTH_M = 1300;
@@ -782,10 +798,10 @@ export function calcBlockHP(
   kind: EntityKind,
   ascensionTier: number = 0
 ): number {
-  const mult = ENTITY_STATS[kind].hpMult;
+  const d = Math.max(0, depthMeters);
+  const mult = ENTITY_STATS[kind].hpMult * (kind === 'boss_core' || kind === 'boss_shard' ? 1 : blockHpDepthMult(d));
   if (!Number.isFinite(mult)) return Number.POSITIVE_INFINITY;
   const ascHp = getAscensionHpMultiplier(ascensionTier);
-  const d = Math.max(0, depthMeters);
   const deepRamp = d > 150 ? Math.pow(1 + (d - 150) / 146, 1.36) : 1;
   return Math.max(
     1,

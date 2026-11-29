@@ -4,6 +4,7 @@ import {
   ASCENSION_CONFIG,
   BIOMES,
   GOBLIN_CONFIG,
+  MAX_VAULT_DRAFTS_PER_RUN,
   PHYSICS_CONFIG,
   RETENTION_CONFIG,
   SKILL_CONFIG,
@@ -143,6 +144,7 @@ class RicochetMinerApp {
   private goblinSpawnAtS = -1;
   private goblinNextTryS = 0;
   private goblinSpawned = false;
+  private vaultDraftsThisRun = 0;
   private quickDock!: QuickUpgradeBar;
   private quickDockKey = '';
   private goldRushArmed = false;
@@ -851,7 +853,11 @@ class RicochetMinerApp {
           this.juice.triggerHitStop(0.04);
           this.floatingText.spawn(cx, cy - 18, '+1 SHARD!', '#e879f9', 1.25);
           PlatformSDK.happytime();
-          this.openPerkDraft('vault');
+          // Relics are scarce: one vault draft per run (boss gates still draft)
+          if (this.vaultDraftsThisRun < MAX_VAULT_DRAFTS_PER_RUN) {
+            this.vaultDraftsThisRun++;
+            this.openPerkDraft('vault');
+          }
         }
 
         if (payout > 0 && !isGoblin) {
@@ -1643,6 +1649,7 @@ class RicochetMinerApp {
     this.audio.setMusicHype(false);
     this.goblinSpawned = false;
     this.goblinNextTryS = 0;
+    this.vaultDraftsThisRun = 0;
     this.goblinSpawnAtS =
       this.save.runsCompleted >= GOBLIN_CONFIG.MIN_RUNS_COMPLETED && Math.random() < GOBLIN_CONFIG.SPAWN_CHANCE
         ? GOBLIN_CONFIG.SPAWN_DELAY_MIN_S +
