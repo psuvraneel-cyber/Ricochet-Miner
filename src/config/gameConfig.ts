@@ -34,7 +34,8 @@ export type EntityKind =
   | 'pickup_split'
   | 'pickup_magnet'
   | 'pickup_overclock'
-  | 'boss_shard';
+  | 'boss_shard'
+  | 'goblin';
 
 export type BladePassiveId =
   | 'precision_cleave'
@@ -178,7 +179,29 @@ export const ENTITY_STATS: Record<
   pickup_magnet: { hpMult: 0, coinMult: 0 },
   pickup_overclock: { hpMult: 0, coinMult: 0 },
   boss_shard: { hpMult: 0.35, coinMult: 1.5 },
+  // Treasure Goblin: caught by any blade touch, pays a jackpot
+  goblin: { hpMult: 0.35, coinMult: 40 },
 };
+
+/** Treasure Goblin surprise event tuning. */
+export const GOBLIN_CONFIG = {
+  /** Chance a run (from the 3rd run on) features a goblin. */
+  SPAWN_CHANCE: 0.4,
+  MIN_RUNS_COMPLETED: 2,
+  /** Spawn window after launch (sim seconds). */
+  SPAWN_DELAY_MIN_S: 1.5,
+  SPAWN_DELAY_MAX_S: 5,
+  /** Give up spawning if no free row segment is found by then. */
+  SPAWN_DEADLINE_S: 9,
+  /** Escapes (no payout) after this long. */
+  LIFETIME_S: 8,
+  PATROL_SPEED: 95,
+  FLEE_SPEED: 230,
+  FLEE_RADIUS_PX: 170,
+  RADIUS: 22,
+  /** Minimum contiguous empty cells it needs to run around in. */
+  MIN_FREE_CELLS: 3,
+} as const;
 
 export const SKILL_CONFIG = {
   MAG_PULSE_BASE_COOLDOWN_S: 4.0,

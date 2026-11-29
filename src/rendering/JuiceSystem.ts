@@ -68,6 +68,11 @@ export class JuiceSystem {
     this.zoomPulse = Math.max(this.zoomPulse, Math.min(0.018, alpha * 0.04));
   }
 
+  /** Cinematic camera punch-in (bigger than the vignette's micro zoom), decays over ~1s. */
+  triggerZoomPunch(amount: number): void {
+    this.zoomPulse = Math.max(this.zoomPulse, Math.min(0.12, amount));
+  }
+
   addShockwave(x: number, y: number, maxRadius: number, color: string = '#fb923c'): void {
     const sw = this.shockwaves[this.shockwaveCursor];
     this.shockwaveCursor = (this.shockwaveCursor + 1) % SHOCKWAVE_POOL_SIZE;
@@ -114,7 +119,8 @@ export class JuiceSystem {
       this.vignetteAlpha = Math.max(0, this.vignetteAlpha - dt * 1.45);
     }
     if (this.zoomPulse > 0) {
-      this.zoomPulse = Math.max(0, this.zoomPulse - dt * 0.08);
+      // Large punches ease out faster so the camera never lingers zoomed in
+      this.zoomPulse = Math.max(0, this.zoomPulse - dt * Math.max(0.08, this.zoomPulse * 1.6));
     }
 
     for (let i = 0; i < SHOCKWAVE_POOL_SIZE; i++) {

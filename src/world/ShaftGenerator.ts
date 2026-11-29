@@ -240,6 +240,22 @@ export class ShaftGenerator {
     entities.push(entry, exit);
   }
 
+  /**
+   * Treasure Goblin at (col,row) running inside the empty span [spanStartCol, spanEndCol].
+   * Rows are local to the current shaft (same space as generated blocks).
+   */
+  createGoblin(col: number, row: number, spanStartCol: number, spanEndCol: number, lifeS: number, speed: number, radius: number): BlockEntity {
+    const globalRow = this.options.baseRowOffset + row;
+    const depthMeters = globalRow * PHYSICS_CONFIG.METERS_PER_ROW;
+    const goblin = this.createBlock('goblin', col, row, depthMeters, this.getBiomeForRow(globalRow).index);
+    goblin.radius = radius;
+    goblin.minX = spanStartCol * PHYSICS_CONFIG.TILE_SIZE + 2;
+    goblin.maxX = (spanEndCol + 1) * PHYSICS_CONFIG.TILE_SIZE - 2;
+    goblin.vx = (col % 2 === 0 ? 1 : -1) * speed;
+    goblin.lifeS = lifeS;
+    return goblin;
+  }
+
   private getBiomeForRow(globalRow: number) {
     const depth = globalRow * PHYSICS_CONFIG.METERS_PER_ROW;
     for (let i = BIOMES.length - 1; i >= 0; i--) {
