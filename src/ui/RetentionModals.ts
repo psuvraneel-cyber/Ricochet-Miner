@@ -4,6 +4,7 @@ import type { SaveData } from '../sdk/SaveManager';
 import type { RetentionSystem } from '../systems/RetentionSystem';
 import { formatCompact } from '../utils/format';
 import { AdButton } from './AdButton';
+import { createProgressBar } from './progressBar';
 import { svgIcon } from './icons';
 import { UI_ICONS } from './uiAssets';
 
@@ -183,6 +184,21 @@ export class RetentionModals {
       this.hide();
       onClose();
     });
+    // Locked biomes: show how far the player is from each one
+    this.backdrop.querySelectorAll('[data-biome]').forEach((el) => {
+      const idx = Number((el as HTMLElement).dataset.biome);
+      const biome = BIOMES[idx];
+      if (!biome || idx <= save.unlockedBiomeIndex) return;
+      const wrap = document.createElement('div');
+      wrap.style.cssText = 'width:100%;padding:0 4px 4px;';
+      wrap.appendChild(
+        createProgressBar(
+          save.maxDepthMeters / Math.max(1, biome.startDepthM),
+          i18n.t('unlock_at_fmt').replace('{m}', String(biome.startDepthM))
+        )
+      );
+      el.insertAdjacentElement('afterend', wrap);
+    });
     this.backdrop.querySelectorAll('[data-biome]').forEach((el) => {
       el.addEventListener('click', () => {
         onSelectBiome(Number((el as HTMLElement).dataset.biome));
@@ -263,6 +279,16 @@ export class RetentionModals {
       this.hide();
       onContinue();
     });
+  }
+
+  /** Adds a small centred note at the bottom of the open modal (e.g. a reset countdown). */
+  appendNote(text: string): void {
+    const shell = this.backdrop.querySelector('.arcade-modal-shell');
+    if (!shell) return;
+    const note = document.createElement('div');
+    note.className = 'rm-modal-note';
+    note.textContent = text;
+    shell.appendChild(note);
   }
 
   hide(): void {

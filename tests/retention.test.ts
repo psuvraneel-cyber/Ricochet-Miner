@@ -3,27 +3,29 @@ import { createDefaultSave } from '../src/sdk/SaveManager';
 import { RetentionSystem } from '../src/systems/RetentionSystem';
 
 describe('RetentionSystem', () => {
-  it('enforces Run 3 unlock, 15m minimum, 4h cap, and negative clock guard on Offline Idle Drill', () => {
+  it('enforces Run 1 unlock, 10m minimum, 10h cap, and negative clock guard on Offline Idle Drill (v1.1)', () => {
     const retention = new RetentionSystem();
     const save = createDefaultSave(1000000);
     save.recentRunCoinsPerMin = 200;
 
-    // Before Run 3 -> 0
-    save.runsCompleted = 2;
+    // Before the first completed run -> 0
+    save.runsCompleted = 0;
     expect(retention.calculateOfflineEarnings(save, 1000000 + 3600000)).toBe(0);
 
-    // After Run 3, < 15 mins -> 0
-    save.runsCompleted = 3;
-    expect(retention.calculateOfflineEarnings(save, 1000000 + 10 * 60000)).toBe(0);
+    // After Run 1, < 10 mins -> 0
+    save.runsCompleted = 1;
+    expect(retention.calculateOfflineEarnings(save, 1000000 + 9 * 60000)).toBe(0);
+    expect(retention.calculateOfflineEarnings(save, 1000000 + 11 * 60000)).toBeGreaterThan(0);
 
     // Negative clock tampering -> 0
     expect(retention.calculateOfflineEarnings(save, 500000)).toBe(0);
 
-    // 4 hours vs 12 hours must cap identically at 4 hours
-    const at4h = retention.calculateOfflineEarnings(save, 1000000 + 4 * 3600000);
-    const at12h = retention.calculateOfflineEarnings(save, 1000000 + 12 * 3600000);
-    expect(at4h).toBeGreaterThan(0);
-    expect(at12h).toBe(at4h);
+    // 10 hours vs 16 hours must cap identically at 10 hours (an overnight absence pays in full)
+    const at10h = retention.calculateOfflineEarnings(save, 1000000 + 10 * 3600000);
+    const at16h = retention.calculateOfflineEarnings(save, 1000000 + 16 * 3600000);
+    expect(at10h).toBeGreaterThan(0);
+    expect(at16h).toBe(at10h);
+    expect(retention.getOfflineHaulEstimate(save)).toBe(at10h);
   });
 
   it('rotates 3 daily quests and awards Mega Chest after all 3 are claimed', () => {

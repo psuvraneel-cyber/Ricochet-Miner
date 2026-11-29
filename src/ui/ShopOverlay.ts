@@ -8,6 +8,7 @@ import type { ProgressionSystem } from '../systems/ProgressionSystem';
 import type { SkinSystem } from '../systems/SkinSystem';
 import { formatCompact } from '../utils/format';
 import { AdButton } from './AdButton';
+import { createProgressBar } from './progressBar';
 import { svgIcon } from './icons';
 import { UI_ICONS, UPGRADE_ICON_URLS } from './uiAssets';
 
@@ -269,6 +270,22 @@ export class ShopOverlay {
     }
 
     this.bodyEl.innerHTML = bodyHtml;
+    if (this.tab === 'skins') {
+      // Collection pull: show how close each locked blade is
+      const cards = this.bodyEl.querySelectorAll('.rm-skin-card');
+      SKINS.forEach((skin, i) => {
+        const prog = skins.getUnlockProgress(save, skin);
+        const card = cards[i];
+        if (!prog || !card) return;
+        const label =
+          prog.unit === 'm'
+            ? `${prog.current}/${prog.target}m`
+            : prog.unit === 'coins'
+            ? `${formatCompact(prog.current)}/${formatCompact(prog.target)}`
+            : `${prog.current}/${prog.target}`;
+        card.appendChild(createProgressBar(prog.progress, label));
+      });
+    }
 
     this.headerEl.querySelector('[data-act="close"]')?.addEventListener('click', () => {
       this.close();

@@ -297,6 +297,65 @@ export function injectGameStyles(): void {
       from { box-shadow: inset 0 0 34px 6px rgba(249, 115, 22, 0.55); }
       to { box-shadow: inset 0 0 64px 16px rgba(253, 224, 71, 0.85); }
     }
+    .rm-retention-strip {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      width: 100%;
+    }
+    .rm-retention-line {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      font-family: 'Lilita One', 'Fredoka', system-ui, sans-serif;
+      font-size: 12px;
+      color: #fde68a;
+      text-shadow: 0 2px 0 #1a1310;
+      text-align: center;
+    }
+    .rm-retention-line img {
+      width: 18px;
+      height: 18px;
+      object-fit: contain;
+    }
+    .rm-retention-line .rm-btn {
+      min-height: 30px;
+      padding: 3px 10px;
+      font-size: 12px;
+    }
+    .rm-unlock-progress {
+      position: relative;
+      width: 100%;
+      height: 14px;
+      border-radius: 7px;
+      border: 2px solid #1a1310;
+      background: #1e1612;
+      overflow: hidden;
+      margin-top: 3px;
+    }
+    .rm-unlock-progress > span:first-child {
+      position: absolute;
+      left: 0;
+      top: 0;
+      bottom: 0;
+      background: linear-gradient(90deg, #d97706, #fbbf24);
+    }
+    .rm-unlock-progress > span:last-child {
+      position: relative;
+      display: block;
+      font-size: 9px;
+      line-height: 10px;
+      text-align: center;
+      color: #fffbeb;
+      text-shadow: 0 1px 0 #1a1310;
+    }
+    .rm-modal-note {
+      text-align: center;
+      font-size: 11px;
+      color: #cbd5e1;
+      font-weight: 800;
+    }
     .rm-quick-pop {
       animation: rmQuickPop 0.28s ease-out;
     }
