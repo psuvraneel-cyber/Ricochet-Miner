@@ -35,6 +35,9 @@ import {
 } from './sdk/SaveManager';
 import type { ChunkSpriteKey } from './rendering/SpriteAtlas';
 import { ArtifactSystem } from './systems/ArtifactSystem';
+import { bossGateDestroyedFraction, computeNextGoal } from './systems/NextGoal';
+import { pickCoreUpgrades, pickQuickUpgrades } from './systems/QuickUpgrades';
+import { QuickUpgradeBar } from './ui/QuickUpgradeBar';
 import { EconomySystem } from './systems/EconomySystem';
 import { MonetizationSystem } from './systems/MonetizationSystem';
 import { ProgressionSystem } from './systems/ProgressionSystem';
@@ -71,6 +74,9 @@ function shaftSeedForRun(runsCompleted: number): number {
 }
 
 const COIN_POOL_SIZE = 96;
+/** Runs shorter than this (with nothing notable) skip the full Run Summary modal. */
+const SHORT_RUN_SKIP_S = 8;
+const DESKTOP_DOCK_MIN_WIDTH = 900;
 const FIRST_RUN_AIM_ASSIST_DEG = 15;
 const FIRST_RUN_PAYOUT_FLOOR = 40;
 const RUN_AUTOSAVE_INTERVAL_S = 10;
@@ -90,6 +96,8 @@ class RicochetMinerApp {
   private tabs = new TabCoordinator(safeLocalStorage(), () => this.suspendForOtherTab());
   private suspendedForOtherTab = false;
   private otherTabOverlay: HTMLDivElement | null = null;
+  private quickDock!: QuickUpgradeBar;
+  private quickDockKey = '';
   private cloudSaves = new CloudSaveQueue(
     (json) => PlatformSDK.saveCloudData(json),
     (err) => recordCrash('rejection', err)
@@ -369,6 +377,13 @@ class RicochetMinerApp {
       this.ftue.updateLayout(layout);
     });
 
+    this.quickDock = new QuickUpgradeBar((id) => {
+      if (this.quickBuy(id)) this.quickDock.flash(id);
+    });
+    this.quickDock.el.classList.add('rm-quick-dock');
+    this.quickDock.el.style.display = 'none';
+    this.uiRoot.appendChild(this.quickDock.el);
+
     this.shop = new ShopOverlay(this.uiRoot);
     this.summary = new RunSummaryModal(this.uiRoot);
     this.victoryModal = new AscensionVictoryModal(this.uiRoot);
@@ -379,7 +394,7 @@ class RicochetMinerApp {
     this.perkDraftModal = new PerkDraftModal(this.uiRoot);
 
     const dedicatedSfxSelector =
-      '[data-upg], [data-free-upg], [data-coin-unlock], [data-rv-skin], [data-act="prestige"], [data-perk], [data-qclaim], [data-act="mega"], [data-act="claim"], [data-feat-claim], [data-hud="recall"], [data-hud="magpulse"], [data-hud="overclock"], [data-biome], [data-act="collect"], [data-act="collect2x"], [data-hud="aim-mode"], [data-hud="speed"], [data-equip], [data-act="close"], [data-set="close"]';
+      '[data-upg], [data-quick-upg], [data-free-upg], [data-coin-unlock], [data-rv-skin], [data-act="prestige"], [data-perk], [data-qclaim], [data-act="mega"], [data-act="claim"], [data-feat-claim], [data-hud="recall"], [data-hud="magpulse"], [data-hud="overclock"], [data-biome], [data-act="collect"], [data-act="collect2x"], [data-hud="aim-mode"], [data-hud="speed"], [data-equip], [data-act="close"], [data-set="close"]';
 
     this.uiRoot.addEventListener('pointerdown', (e) => {
       this.audio.unlock();
@@ -614,6 +629,12 @@ class RicochetMinerApp {
           this.prepareNextRun();
         }
       },
+      onConfirm: () => {
+        if (this.stateMachine.state !== 'RUN_SUMMARY' || !this.summary.isShowing()) return false;
+        this.summary.hide();
+        this.prepareNextRun();
+        return true;
+      },
       onToggleMute: () => {
         this.audio.unlock();
         this.save.settings.muted = this.audio.toggleMute();
@@ -621,7 +642,17 @@ class RicochetMinerApp {
       },
       onTogglePause: () => this.togglePause(),
       onBuyUpgradeSlot: (slotIndex) => {
-        if (this.stateMachine.state !== 'SHOP') return;
+        const st = this.stateMachine.state;
+        if (st === 'AIMING' || st === 'RUN_SUMMARY') {
+          // 1-6 hotkeys buy core upgrades straight from aiming / the run summary
+          const quickSpec = UPGRADES[slotIndex];
+          if (quickSpec && this.quickBuy(quickSpec.id)) {
+            this.quickDock.flash(quickSpec.id);
+            this.summary.refreshQuick();
+          }
+          return;
+        }
+        if (st !== 'SHOP') return;
         const spec = UPGRADES[slotIndex];
         if (spec) {
           if (this.economy.buyUpgrade(this.save, spec.id)) {
@@ -935,6 +966,44 @@ class RicochetMinerApp {
     const sx = layout.shaftX + lead.x * layout.scale;
     const sy = layout.topOffsetPx + (lead.y - this.cameraY) * layout.scale;
     this.hud.updateSlamPrompt(true, sx, Math.min(layout.cssHeight - 120, Math.max(layout.topOffsetPx + 40, sy)));
+  }
+
+  /** Quick-upgrade dock while aiming: 3 smart chips on phones, 6 hotkeyed rows on desktop. */
+  private updateQuickDock(): void {
+    const show =
+      this.stateMachine.state === 'AIMING' && this.save.runsCompleted > 0 && !this.suspendedForOtherTab;
+    if (!show) {
+      if (this.quickDock.el.style.display !== 'none') this.quickDock.el.style.display = 'none';
+      this.quickDockKey = '';
+      return;
+    }
+    const layout = this.viewport.getLayout();
+    const desktop = layout.cssWidth >= DESKTOP_DOCK_MIN_WIDTH && !layout.isPortrait;
+    const levels = UPGRADES.map((u) => this.save.upgrades[u.id]).join(',');
+    const key = `${desktop ? 'd' : 'm'}|${layout.cssWidth}x${layout.cssHeight}|${Math.floor(this.save.coins)}|${levels}`;
+    if (key === this.quickDockKey) return;
+    this.quickDockKey = key;
+    this.quickDock.el.classList.toggle('rm-quick-dock-desktop', desktop);
+    this.quickDock.render(desktop ? pickCoreUpgrades(this.save, this.economy) : pickQuickUpgrades(this.save, this.economy));
+    if (!desktop) {
+      // Sit just above the bottom console, whose height varies with width & language
+      const consoleEl = this.uiRoot.querySelector('.rm-arcade-console') as HTMLElement | null;
+      const top = consoleEl?.getBoundingClientRect().top ?? layout.cssHeight - 110;
+      this.quickDock.el.style.bottom = `${Math.max(12, Math.round(layout.cssHeight - top + 8))}px`;
+    } else {
+      this.quickDock.el.style.bottom = '';
+    }
+  }
+
+  /** One-tap purchase from the summary / dock / desktop strip (no shop modal). */
+  private quickBuy(id: UpgradeId): boolean {
+    if (!this.economy.buyUpgrade(this.save, id)) {
+      this.audio.playError();
+      return false;
+    }
+    this.audio.playUpgrade();
+    this.persistSave();
+    return true;
   }
 
   private recallAllOrbs(): void {
@@ -1549,6 +1618,12 @@ class RicochetMinerApp {
         currentAscensionTier: this.save.ascensionTier,
         onRelaunch: () => this.prepareNextRun(),
         onOpenShop: () => this.openShop(),
+        nextGoal: computeNextGoal(this.save, this.economy),
+        quick: {
+          getChips: () => pickQuickUpgrades(this.save, this.economy),
+          onBuy: (id) => this.quickBuy(id),
+          getAffordableCount: () => UPGRADES.filter((u) => this.economy.canAfford(this.save, u.id)).length,
+        },
         onStartZeroMeterRun: () => {
           this.progression.selectBiome(this.save, 0);
           this.persistSave();
@@ -1579,6 +1654,22 @@ class RicochetMinerApp {
         },
       });
     };
+
+    const isNewBest = this.runMaxDepthM > this.runStartBestDepthM && this.runMaxDepthM > 5;
+    if (
+      this.runElapsedS < SHORT_RUN_SKIP_S &&
+      this.save.runsCompleted > 1 &&
+      !isNewBest &&
+      !this.pendingBiomeUnlock &&
+      !showDouble &&
+      !hasCriticalTarget
+    ) {
+      // Short, unremarkable run: no modal. Flash the haul and go straight back to aiming,
+      // where the quick-upgrade dock is waiting.
+      this.hud.showToast(i18n.t('coins_toast_fmt').replace('{n}', formatCompact(this.runCoins)), 1300);
+      void this.prepareNextRun();
+      return;
+    }
 
     const unlockData = this.pendingBiomeUnlock;
     this.pendingBiomeUnlock = null;
@@ -1924,8 +2015,11 @@ class RicochetMinerApp {
     const bossPct = ((currentDepth - bossStart) / bossSpan) * 100;
     const bossNear = bossEnd - currentDepth <= 15;
     const nextBiomeNum = Math.min(6, selectedBiome.index + 2);
-    const bossText =
-      selectedBiome.index >= ASCENSION_CONFIG.FINAL_BIOME_INDEX
+    const gateDestroyed =
+      selectedBiome.index === this.save.unlockedBiomeIndex ? bossGateDestroyedFraction(this.save) : 0;
+    const bossText = gateDestroyed > 0.01 && this.stateMachine.state !== 'RUNNING'
+      ? i18n.t('goal_boss_fmt').replace('{pct}', String(Math.min(99, Math.floor(gateDestroyed * 100))))
+      : selectedBiome.index >= ASCENSION_CONFIG.FINAL_BIOME_INDEX
         ? `${Math.floor(currentDepth)}m / ${ASCENSION_CONFIG.FINAL_GATE_DEPTH_M}m (${i18n.t('boss_gate')})`
         : i18n
             .t('boss_progress_fmt')
@@ -2002,6 +2096,7 @@ class RicochetMinerApp {
     });
 
     this.updateSlamCoach();
+    this.updateQuickDock();
 
     this.renderer.render(this.viewport.getLayout(), {
       cameraY: this.cameraY,
