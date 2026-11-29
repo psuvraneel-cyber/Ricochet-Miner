@@ -10,6 +10,7 @@ import {
   type ArtifactId,
   type UpgradeId,
 } from './config/gameConfig';
+import { getDefaultAimMode, type AimMode } from './core/aimDefaults';
 import { installCrashReporter, recordCrash, showFatalRetryScreen } from './core/CrashReporter';
 import { GameLoop } from './core/GameLoop';
 import { InputManager, type AimFeedback } from './core/InputManager';
@@ -23,6 +24,7 @@ import { ParticlePool } from './rendering/ParticlePool';
 import { Renderer } from './rendering/Renderer';
 import { PlatformSDK } from './sdk/PlatformSDK';
 import {
+  CloudSaveQueue,
   SaveManager,
   createDefaultSave,
   parseAndMigrateSave,
@@ -69,6 +71,10 @@ class RicochetMinerApp {
   private uiRoot: HTMLElement;
   private adShield: HTMLDivElement;
   private saveManager = new SaveManager();
+  private cloudSaves = new CloudSaveQueue(
+    (json) => PlatformSDK.saveCloudData(json),
+    (err) => recordCrash('rejection', err)
+  );
   private save: SaveData = createDefaultSave();
 
   private stateMachine = new StateMachine();
@@ -1193,9 +1199,10 @@ class RicochetMinerApp {
     this.runElapsedS += dt;
     this.runAutosaveTimerS += dt;
     if (this.runAutosaveTimerS >= RUN_AUTOSAVE_INTERVAL_S) {
-      // Coins are credited to save.coins live; checkpoint so a crash mid-run loses <= 10s
+      // Coins are credited to save.coins live; checkpoint so a crash mid-run loses <= 10s.
+      // Also stamp activity so an unclean exit can't count active play as offline idle time.
       this.runAutosaveTimerS = 0;
-      this.persistSave();
+      this.persistSave(true);
     }
     if (this.juice.consumeHitStop(dt)) {
       this.juice.update(dt);
@@ -2002,10 +2009,8 @@ class RicochetMinerApp {
     });
   }
 
-  private getDefaultAimModeForDevice(): 'slingshot' | 'direct' {
-    // v1.1: touch-to-aim (tap or drag toward the target, release to fire) on every device.
-    // Slingshot remains an opt-in setting; its drag-down cancel made tap/drag-toward-target do nothing.
-    return 'direct';
+  private getDefaultAimModeForDevice(): AimMode {
+    return getDefaultAimMode();
   }
 
   private isTouchInput(): boolean {
@@ -2076,15 +2081,24 @@ class RicochetMinerApp {
   }
 
   private persistSave(markActive: boolean = false): void {
-    try {
-      if (markActive) {
-        this.save.lastActiveTimestamp = PlatformSDK.getServerTimeMs();
+    if (markActive) {
+      // Never let a failing SDK clock lookup block the local checkpoint
+      let nowMs = Date.now();
+      try {
+        nowMs = PlatformSDK.getServerTimeMs();
+      } catch (err) {
+        recordCrash('error', err);
       }
-      const json = this.saveManager.saveLocal(this.save);
-      PlatformSDK.saveCloudData(json).catch((err) => recordCrash('rejection', err));
+      this.save.lastActiveTimestamp = nowMs;
+    }
+    let json: string;
+    try {
+      json = this.saveManager.saveLocal(this.save);
     } catch (err) {
       recordCrash('error', err);
+      return;
     }
+    this.cloudSaves.enqueue(json);
   }
 }
 

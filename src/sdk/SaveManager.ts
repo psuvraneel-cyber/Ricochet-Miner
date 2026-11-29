@@ -225,6 +225,40 @@ export function resolveSaveConflict(localSave: SaveData, cloudSave: SaveData | n
   return cloudSave.saveTimestamp > localSave.saveTimestamp ? cloudSave : localSave;
 }
 
+/**
+ * Serializes cloud writes in save order and coalesces bursts: at most one write is in flight,
+ * and only the newest pending snapshot is written next, so an older snapshot can never land
+ * after a newer one.
+ */
+export class CloudSaveQueue {
+  private inFlight = false;
+  private pending: string | null = null;
+
+  constructor(
+    private readonly writer: (json: string) => Promise<void>,
+    private readonly onError: (err: unknown) => void = () => {}
+  ) {}
+
+  enqueue(json: string): void {
+    this.pending = json;
+    if (!this.inFlight) void this.drain();
+  }
+
+  private async drain(): Promise<void> {
+    this.inFlight = true;
+    while (this.pending !== null) {
+      const next = this.pending;
+      this.pending = null;
+      try {
+        await this.writer(next);
+      } catch (err) {
+        this.onError(err);
+      }
+    }
+    this.inFlight = false;
+  }
+}
+
 export interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;

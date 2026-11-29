@@ -3,8 +3,11 @@ import { PHYSICS_CONFIG } from '../src/config/gameConfig';
 import { CRASH_LOG_KEY, readCrashLog, recordCrash } from '../src/core/CrashReporter';
 import { InputManager, type InputCallbacks } from '../src/core/InputManager';
 import { MAX_CANVAS_DPR, ViewportManager } from '../src/core/ViewportManager';
+import { getDefaultAimMode } from '../src/core/aimDefaults';
+import { SpriteAtlas } from '../src/rendering/SpriteAtlas';
 import { PhysicsEngine } from '../src/physics/PhysicsEngine';
-import { createDefaultSave, parseAndMigrateSave } from '../src/sdk/SaveManager';
+import { CloudSaveQueue, createDefaultSave, parseAndMigrateSave } from '../src/sdk/SaveManager';
+import type { SkinSpec } from '../src/config/gameConfig';
 import { RetentionSystem } from '../src/systems/RetentionSystem';
 import { FTUE_TARGET_WORLD } from '../src/ui/FTUEOverlay';
 import type { BlockEntity } from '../src/world/Entities';
@@ -66,8 +69,12 @@ function setupInput(mode: 'direct' | 'slingshot') {
 }
 
 describe('v1.1 Tier 1 — touch-to-aim input', () => {
-  it('a single TAP on the Run-1 TNT fires straight at it in direct (default) mode', () => {
-    const { canvas, win, launches, ptr } = setupInput('direct');
+  it('the app default aim mode is touch-to-aim (direct) on every device', () => {
+    expect(getDefaultAimMode()).toBe('direct');
+  });
+
+  it('with the app default aim mode, a single TAP on the Run-1 TNT fires straight at it', () => {
+    const { canvas, win, launches, ptr } = setupInput(getDefaultAimMode());
     canvas.dispatch('pointerdown', ptr(FTUE_TARGET_WORLD.x, FTUE_TARGET_WORLD.y));
     win.dispatch('pointerup', ptr(FTUE_TARGET_WORLD.x, FTUE_TARGET_WORLD.y));
     expect(launches).toHaveLength(1);
@@ -191,6 +198,93 @@ describe('v1.1 Tier 1 — daily streak integrity', () => {
     retention.claimDailyLoginReward(save, d1);
     retention.syncLoginStreakState(save, Date.UTC(2026, 10, 4, 12));
     expect(save.loginStreak.day).toBe(1);
+  });
+});
+
+describe('v1.1 Tier 1 — cloud save ordering & sprite retry', () => {
+  it('serializes cloud writes and never lets an older snapshot land after a newer one', async () => {
+    const written: string[] = [];
+    const resolvers: Array<() => void> = [];
+    const queue = new CloudSaveQueue(
+      (json) =>
+        new Promise<void>((resolve) => {
+          resolvers.push(() => {
+            written.push(json);
+            resolve();
+          });
+        })
+    );
+    queue.enqueue('v1');
+    queue.enqueue('v2');
+    queue.enqueue('v3'); // supersedes v2 while v1 is still in flight
+    expect(resolvers).toHaveLength(1);
+    resolvers.shift()!();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(resolvers).toHaveLength(1);
+    resolvers.shift()!();
+    await Promise.resolve();
+    expect(written).toEqual(['v1', 'v3']);
+  });
+
+  it('keeps writing after a failed cloud write', async () => {
+    const written: string[] = [];
+    const errors: unknown[] = [];
+    let fail = true;
+    const queue = new CloudSaveQueue(
+      async (json) => {
+        if (fail) {
+          fail = false;
+          throw new Error('offline');
+        }
+        written.push(json);
+      },
+      (e) => errors.push(e)
+    );
+    queue.enqueue('a');
+    await Promise.resolve();
+    queue.enqueue('b');
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    expect(errors).toHaveLength(1);
+    expect(written).toEqual(['b']);
+  });
+
+  it('retries a failed lazy sprite after a backoff instead of giving up for the session', async () => {
+    const requested: string[] = [];
+    let failSkins = true;
+    class FakeImage {
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      set src(v: string) {
+        requested.push(v);
+        const fail = failSkins && v.includes('copper');
+        queueMicrotask(() => (fail ? this.onerror?.() : this.onload?.()));
+      }
+    }
+    (globalThis as { Image?: unknown }).Image = FakeImage;
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    try {
+      const atlas = new SpriteAtlas();
+      await atlas.loadAll();
+      const skin = { id: 'copper_gear' } as SkinSpec;
+      const copperRequests = () => requested.filter((u) => u.includes('copper')).length;
+
+      atlas.getPropSawblade(skin); // first miss -> request (fails)
+      await Promise.resolve();
+      expect(copperRequests()).toBe(1);
+      atlas.getPropSawblade(skin); // inside backoff window -> no new request
+      expect(copperRequests()).toBe(1);
+
+      failSkins = false;
+      nowSpy.mockReturnValue(1_000_000 + 2_500); // past the 2s backoff
+      atlas.getPropSawblade(skin);
+      await Promise.resolve();
+      expect(copperRequests()).toBe(2);
+      expect(atlas.getPropSawblade(skin)).not.toBeNull();
+    } finally {
+      nowSpy.mockRestore();
+      delete (globalThis as { Image?: unknown }).Image;
+    }
   });
 });
 

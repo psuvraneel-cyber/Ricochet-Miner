@@ -136,6 +136,9 @@ export class SpriteAtlas {
   // (eager-loading all 98 images cost ~19 MB of decoded bitmaps on every boot).
   private lazyUrls = new Map<string, string>();
   private lazyRequested = new Set<string>();
+  // Failed lazy loads retry with exponential backoff (2s, 4s, ... capped at 30s)
+  private lazyRetryAtMs = new Map<string, number>();
+  private lazyFailures = new Map<string, number>();
 
   private static isLazyKey(key: string): boolean {
     return (
@@ -156,7 +159,15 @@ export class SpriteAtlas {
         this.images.set(key, img);
         resolve();
       };
-      img.onerror = () => resolve();
+      img.onerror = () => {
+        // Allow a later request to retry after a transient network/CDN failure
+        if (this.lazyRequested.delete(key)) {
+          const fails = (this.lazyFailures.get(key) ?? 0) + 1;
+          this.lazyFailures.set(key, fails);
+          this.lazyRetryAtMs.set(key, Date.now() + Math.min(30_000, 2_000 * 2 ** (fails - 1)));
+        }
+        resolve();
+      };
       img.src = url;
     });
   }
@@ -166,7 +177,7 @@ export class SpriteAtlas {
     const hit = this.images.get(key);
     if (hit) return hit;
     const url = this.lazyUrls.get(key);
-    if (url && !this.lazyRequested.has(key)) {
+    if (url && !this.lazyRequested.has(key) && Date.now() >= (this.lazyRetryAtMs.get(key) ?? 0)) {
       this.lazyRequested.add(key);
       void this.loadOne(key, url);
     }
