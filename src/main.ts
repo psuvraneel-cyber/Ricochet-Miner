@@ -35,6 +35,9 @@ import {
 } from './sdk/SaveManager';
 import type { ChunkSpriteKey } from './rendering/SpriteAtlas';
 import { ArtifactSystem } from './systems/ArtifactSystem';
+import { bossGateDestroyedFraction, computeNextGoal } from './systems/NextGoal';
+import { pickCoreUpgrades, pickQuickUpgrades } from './systems/QuickUpgrades';
+import { QuickUpgradeBar } from './ui/QuickUpgradeBar';
 import { EconomySystem } from './systems/EconomySystem';
 import { MonetizationSystem } from './systems/MonetizationSystem';
 import { ProgressionSystem } from './systems/ProgressionSystem';
@@ -65,7 +68,24 @@ function safeLocalStorage(): StorageLike | null {
   }
 }
 
+/** Deterministic per-run shaft seed (stable across shop open/close, new after each run). */
+function shaftSeedForRun(runsCompleted: number): number {
+  return (0x5249434f ^ Math.imul(runsCompleted + 1, 2654435761)) >>> 0;
+}
+
 const COIN_POOL_SIZE = 96;
+/** Runs shorter than this (with nothing notable) skip the full Run Summary modal. */
+const SHORT_RUN_SKIP_S = 8;
+const DESKTOP_DOCK_MIN_WIDTH = 900;
+// Frenzy: burst of hits (or a TNT chain) -> temporary double coins
+const FRENZY_DURATION_S = 6;
+const FRENZY_EXTEND_S = 2;
+const FRENZY_MAX_S = 10;
+const FRENZY_COOLDOWN_S = 8;
+const FRENZY_HIT_WINDOW_S = 3;
+const FRENZY_TNT_WINDOW_S = 2;
+const FRENZY_BASE_HITS = 12;
+const FRENZY_HITS_PER_BLADE = 4;
 const FIRST_RUN_AIM_ASSIST_DEG = 15;
 const FIRST_RUN_PAYOUT_FLOOR = 40;
 const RUN_AUTOSAVE_INTERVAL_S = 10;
@@ -85,6 +105,15 @@ class RicochetMinerApp {
   private tabs = new TabCoordinator(safeLocalStorage(), () => this.suspendForOtherTab());
   private suspendedForOtherTab = false;
   private otherTabOverlay: HTMLDivElement | null = null;
+  private frenzyTimerS = 0;
+  private frenzyCooldownS = 0;
+  private frenzyHitTimes: number[] = [];
+  private frenzyTntTimes: number[] = [];
+  private frenzyEl!: HTMLDivElement;
+  private frenzyPillEl!: HTMLDivElement;
+  private frenzyPillText = '';
+  private quickDock!: QuickUpgradeBar;
+  private quickDockKey = '';
   private cloudSaves = new CloudSaveQueue(
     (json) => PlatformSDK.saveCloudData(json),
     (err) => recordCrash('rejection', err)
@@ -224,6 +253,7 @@ class RicochetMinerApp {
     const cloudSave = cloudRaw ? parseAndMigrateSave(cloudRaw, nowMs) : null;
     this.save = resolveSaveConflict(localSave, cloudSave);
     this.tabs.claim(nowMs);
+    if (this.economy.isDroneUnlocked(this.save)) this.save.droneAnnounced = true;
 
     i18n.setLocale(this.save.settings.localeOverride ?? PlatformSDK.getLocale());
 
@@ -364,6 +394,21 @@ class RicochetMinerApp {
       this.ftue.updateLayout(layout);
     });
 
+    this.frenzyEl = document.createElement('div');
+    this.frenzyEl.className = 'rm-frenzy';
+    this.frenzyEl.style.display = 'none';
+    this.frenzyPillEl = document.createElement('div');
+    this.frenzyPillEl.className = 'rm-pill rm-frenzy-pill';
+    this.frenzyEl.appendChild(this.frenzyPillEl);
+    this.uiRoot.appendChild(this.frenzyEl);
+
+    this.quickDock = new QuickUpgradeBar((id) => {
+      if (this.quickBuy(id)) this.quickDock.flash(id);
+    });
+    this.quickDock.el.classList.add('rm-quick-dock');
+    this.quickDock.el.style.display = 'none';
+    this.uiRoot.appendChild(this.quickDock.el);
+
     this.shop = new ShopOverlay(this.uiRoot);
     this.summary = new RunSummaryModal(this.uiRoot);
     this.victoryModal = new AscensionVictoryModal(this.uiRoot);
@@ -374,7 +419,7 @@ class RicochetMinerApp {
     this.perkDraftModal = new PerkDraftModal(this.uiRoot);
 
     const dedicatedSfxSelector =
-      '[data-upg], [data-free-upg], [data-coin-unlock], [data-rv-skin], [data-act="prestige"], [data-perk], [data-qclaim], [data-act="mega"], [data-act="claim"], [data-feat-claim], [data-hud="recall"], [data-hud="magpulse"], [data-hud="overclock"], [data-biome], [data-act="collect"], [data-act="collect2x"], [data-hud="aim-mode"], [data-hud="speed"], [data-equip], [data-act="close"], [data-set="close"]';
+      '[data-upg], [data-quick-upg], [data-free-upg], [data-coin-unlock], [data-rv-skin], [data-act="prestige"], [data-perk], [data-qclaim], [data-act="mega"], [data-act="claim"], [data-feat-claim], [data-hud="recall"], [data-hud="magpulse"], [data-hud="overclock"], [data-biome], [data-act="collect"], [data-act="collect2x"], [data-hud="aim-mode"], [data-hud="speed"], [data-equip], [data-act="close"], [data-set="close"]';
 
     this.uiRoot.addEventListener('pointerdown', (e) => {
       this.audio.unlock();
@@ -609,6 +654,12 @@ class RicochetMinerApp {
           this.prepareNextRun();
         }
       },
+      onConfirm: () => {
+        if (this.stateMachine.state !== 'RUN_SUMMARY' || !this.summary.isShowing()) return false;
+        this.summary.hide();
+        this.prepareNextRun();
+        return true;
+      },
       onToggleMute: () => {
         this.audio.unlock();
         this.save.settings.muted = this.audio.toggleMute();
@@ -616,7 +667,17 @@ class RicochetMinerApp {
       },
       onTogglePause: () => this.togglePause(),
       onBuyUpgradeSlot: (slotIndex) => {
-        if (this.stateMachine.state !== 'SHOP') return;
+        const st = this.stateMachine.state;
+        if (st === 'AIMING' || st === 'RUN_SUMMARY') {
+          // 1-6 hotkeys buy core upgrades straight from aiming / the run summary
+          const quickSpec = UPGRADES[slotIndex];
+          if (quickSpec && this.quickBuy(quickSpec.id)) {
+            this.quickDock.flash(quickSpec.id);
+            this.summary.refreshQuick();
+          }
+          return;
+        }
+        if (st !== 'SHOP') return;
         const spec = UPGRADES[slotIndex];
         if (spec) {
           if (this.economy.buyUpgrade(this.save, spec.id)) {
@@ -652,6 +713,7 @@ class RicochetMinerApp {
       onBlockHit: (orb, block, _dmg, cleaved, meta) => {
         if (block.kind !== 'boss_armor') {
           this.lastProgressRunS = this.runElapsedS;
+          this.registerFrenzyHit();
         }
         const cx = block.x + block.width * 0.5;
         const cy = block.y + block.height * 0.5;
@@ -687,10 +749,11 @@ class RicochetMinerApp {
         const cx = block.x + block.width * 0.5;
         const cy = block.y + block.height * 0.5;
         this.lastProgressRunS = this.runElapsedS;
-        this.runCoins += coins;
+        const payout = this.frenzyTimerS > 0 ? coins * 2 : coins;
+        this.runCoins += payout;
         this.runBlocksSmashed += 1;
-        this.save.coins += coins;
-        this.save.totalCoinsEarned += coins;
+        this.save.coins += payout;
+        this.save.totalCoinsEarned += payout;
         this.save.stats.blocksDestroyed += 1;
         this.retention.recordQuestProgress(this.save, 'blocksDestroyed', 1);
         if (!isTnt) {
@@ -747,13 +810,14 @@ class RicochetMinerApp {
           this.openPerkDraft('vault');
         }
 
-        if (coins > 0) {
+        if (payout > 0) {
           this.audio.playCoin(cx);
-          this.floatingText.spawn(cx, cy, `+${formatCompact(coins)}`, '#fbbf24', 1);
-          this.spawnCoinDrop(cx, cy, coins);
+          this.floatingText.spawn(cx, cy, `+${formatCompact(payout)}`, this.frenzyTimerS > 0 ? '#fb923c' : '#fbbf24', 1);
+          this.spawnCoinDrop(cx, cy, payout);
         }
       },
       onTntExplode: (x, y, radius) => {
+        this.registerFrenzyTnt();
         this.audio.playExplosion(x);
         if (this.runTntCount >= 2) {
           this.audio.duck(350, 0.55);
@@ -826,9 +890,10 @@ class RicochetMinerApp {
         this.audio.playBumper(orb.comboCount, cx);
         this.save.stats.bumpersHit += 1;
         this.retention.recordQuestProgress(this.save, 'bumpersHit', 1);
-        this.runCoins += coins;
-        this.save.coins += coins;
-        this.save.totalCoinsEarned += coins;
+        const bumperPayout = this.frenzyTimerS > 0 ? coins * 2 : coins;
+        this.runCoins += bumperPayout;
+        this.save.coins += bumperPayout;
+        this.save.totalCoinsEarned += bumperPayout;
         this.floatingText.spawn(cx, cy - 10, '+2 BOUNCE', '#22d3ee', 1.1);
         this.particles.emitSparks(cx, cy, 10, '#e879f9');
       },
@@ -930,6 +995,104 @@ class RicochetMinerApp {
     const sx = layout.shaftX + lead.x * layout.scale;
     const sy = layout.topOffsetPx + (lead.y - this.cameraY) * layout.scale;
     this.hud.updateSlamPrompt(true, sx, Math.min(layout.cssHeight - 120, Math.max(layout.topOffsetPx + 40, sy)));
+  }
+
+  private registerFrenzyHit(): void {
+    const t = this.runElapsedS;
+    const times = this.frenzyHitTimes;
+    times.push(t);
+    while (times.length > 0 && t - times[0] > FRENZY_HIT_WINDOW_S) times.shift();
+    const need = FRENZY_BASE_HITS + FRENZY_HITS_PER_BLADE * this.economy.getEffectiveMultiOrbCount(this.save);
+    if (times.length >= need) {
+      times.length = 0;
+      this.triggerFrenzy();
+    }
+  }
+
+  private registerFrenzyTnt(): void {
+    const t = this.runElapsedS;
+    const times = this.frenzyTntTimes;
+    times.push(t);
+    while (times.length > 0 && t - times[0] > FRENZY_TNT_WINDOW_S) times.shift();
+    if (times.length >= 2) {
+      times.length = 0;
+      this.triggerFrenzy();
+    }
+  }
+
+  private triggerFrenzy(): void {
+    if (this.stateMachine.state !== 'RUNNING') return;
+    if (this.frenzyTimerS > 0) {
+      this.frenzyTimerS = Math.min(FRENZY_MAX_S, this.frenzyTimerS + FRENZY_EXTEND_S);
+      return;
+    }
+    if (this.frenzyCooldownS > 0) return;
+    this.frenzyTimerS = FRENZY_DURATION_S;
+    this.audio.playOverclockReady();
+    this.juice.triggerShake(6);
+    this.juice.triggerVignette(0.25);
+    this.floatingText.spawn(PHYSICS_CONFIG.SHAFT_WIDTH * 0.5, this.cameraY + 200, `${i18n.t('frenzy_label')}!`, '#fb923c', 1.45);
+  }
+
+  private updateFrenzyOverlay(): void {
+    const active = this.frenzyTimerS > 0 && this.stateMachine.state === 'RUNNING';
+    if (!active) {
+      if (this.frenzyEl.style.display !== 'none') this.frenzyEl.style.display = 'none';
+      return;
+    }
+    this.frenzyEl.style.display = 'block';
+    const text = `${i18n.t('frenzy_label')} · ${this.frenzyTimerS.toFixed(1)}s`;
+    if (text !== this.frenzyPillText) {
+      this.frenzyPillText = text;
+      this.frenzyPillEl.textContent = text;
+    }
+  }
+
+  /** One-time celebration when the companion drone first comes online (purchase or depth). */
+  private checkDroneAnnouncement(): void {
+    if (this.save.droneAnnounced || !this.economy.isDroneUnlocked(this.save)) return;
+    this.save.droneAnnounced = true;
+    this.audio.playUpgrade();
+    this.hud.showToast(i18n.t('drone_online'), 2200);
+    this.floatingText.spawn(this.drone.x, this.drone.y - 20, i18n.t('drone_online'), '#38bdf8', 1.3);
+  }
+
+  /** Quick-upgrade dock while aiming: 3 smart chips on phones, 6 hotkeyed rows on desktop. */
+  private updateQuickDock(): void {
+    const show =
+      this.stateMachine.state === 'AIMING' && this.save.runsCompleted > 0 && !this.suspendedForOtherTab;
+    if (!show) {
+      if (this.quickDock.el.style.display !== 'none') this.quickDock.el.style.display = 'none';
+      this.quickDockKey = '';
+      return;
+    }
+    const layout = this.viewport.getLayout();
+    const desktop = layout.cssWidth >= DESKTOP_DOCK_MIN_WIDTH && !layout.isPortrait;
+    const levels = UPGRADES.map((u) => this.save.upgrades[u.id]).join(',');
+    const key = `${desktop ? 'd' : 'm'}|${layout.cssWidth}x${layout.cssHeight}|${Math.floor(this.save.coins)}|${levels}`;
+    if (key === this.quickDockKey) return;
+    this.quickDockKey = key;
+    this.quickDock.el.classList.toggle('rm-quick-dock-desktop', desktop);
+    this.quickDock.render(desktop ? pickCoreUpgrades(this.save, this.economy) : pickQuickUpgrades(this.save, this.economy));
+    if (!desktop) {
+      // Sit just above the bottom console, whose height varies with width & language
+      const consoleEl = this.uiRoot.querySelector('.rm-arcade-console') as HTMLElement | null;
+      const top = consoleEl?.getBoundingClientRect().top ?? layout.cssHeight - 110;
+      this.quickDock.el.style.bottom = `${Math.max(12, Math.round(layout.cssHeight - top + 8))}px`;
+    } else {
+      this.quickDock.el.style.bottom = '';
+    }
+  }
+
+  /** One-tap purchase from the summary / dock / desktop strip (no shop modal). */
+  private quickBuy(id: UpgradeId): boolean {
+    if (!this.economy.buyUpgrade(this.save, id)) {
+      this.audio.playError();
+      return false;
+    }
+    this.audio.playUpgrade();
+    this.persistSave();
+    return true;
   }
 
   private recallAllOrbs(): void {
@@ -1084,12 +1247,17 @@ class RicochetMinerApp {
     this.floatingText.clear();
     this.juice.clear();
 
+    const firstRun = this.save.runsCompleted === 0;
     this.generator.reset({
       baseRowOffset: this.progression.getBaseRowOffset(this.save),
       luckLevel: this.save.upgrades.luck,
       bossGateHpByBiome: this.save.bossGateHpByBiome,
       unlockedBiomeIndex: this.save.unlockedBiomeIndex,
       ascensionTier: this.save.ascensionTier,
+      // Fresh layout every run (was a constant seed: every Quarry run was identical);
+      // the hand-built TNT starter cluster only appears on the very first run.
+      seed: firstRun ? undefined : shaftSeedForRun(this.save.runsCompleted),
+      ftueCluster: firstRun,
     });
     this.generator.ensureChunksUpToRow(24, this.entities);
     this.renderer.prefetchForBiome(this.progression.getSelectedBiome(this.save).index, this.save.equippedSkin);
@@ -1105,6 +1273,10 @@ class RicochetMinerApp {
     this.stateMachine.transition('RUNNING');
     this.loop.setSpeedMultiplier(this.userSpeedMult);
     this.lastProgressRunS = 0;
+    this.frenzyTimerS = 0;
+    this.frenzyCooldownS = 0;
+    this.frenzyHitTimes.length = 0;
+    this.frenzyTntTimes.length = 0;
     this.runCoins = 0;
     this.runStartBestDepthM = this.save.maxDepthMeters;
     const selectedStartDepth = this.progression.getSelectedBiome(this.save).startDepthM;
@@ -1244,6 +1416,12 @@ class RicochetMinerApp {
 
     if (this.magPulseCooldownS > 0) {
       this.magPulseCooldownS = Math.max(0, this.magPulseCooldownS - simDt);
+    }
+    if (this.frenzyTimerS > 0) {
+      this.frenzyTimerS = Math.max(0, this.frenzyTimerS - simDt);
+      if (this.frenzyTimerS <= 0) this.frenzyCooldownS = FRENZY_COOLDOWN_S;
+    } else if (this.frenzyCooldownS > 0) {
+      this.frenzyCooldownS = Math.max(0, this.frenzyCooldownS - simDt);
     }
     if (this.overclockTimerS > 0) {
       this.overclockTimerS = Math.max(0, this.overclockTimerS - simDt);
@@ -1539,6 +1717,12 @@ class RicochetMinerApp {
         currentAscensionTier: this.save.ascensionTier,
         onRelaunch: () => this.prepareNextRun(),
         onOpenShop: () => this.openShop(),
+        nextGoal: computeNextGoal(this.save, this.economy),
+        quick: {
+          getChips: () => pickQuickUpgrades(this.save, this.economy),
+          onBuy: (id) => this.quickBuy(id),
+          getAffordableCount: () => UPGRADES.filter((u) => this.economy.canAfford(this.save, u.id)).length,
+        },
         onStartZeroMeterRun: () => {
           this.progression.selectBiome(this.save, 0);
           this.persistSave();
@@ -1570,6 +1754,23 @@ class RicochetMinerApp {
       });
     };
 
+    const isNewBest = this.runMaxDepthM > this.runStartBestDepthM && this.runMaxDepthM > 5;
+    if (
+      this.runElapsedS < SHORT_RUN_SKIP_S &&
+      this.save.runsCompleted > 1 &&
+      !this.pendingBiomeUnlock &&
+      !showDouble &&
+      !hasCriticalTarget
+    ) {
+      // Short run: no modal. Flash the haul (and any new best) and go straight back to aiming,
+      // where the quick-upgrade dock is waiting. Early on nearly every run is a tiny new best,
+      // so a best alone no longer forces the full summary.
+      const coinsText = i18n.t('coins_toast_fmt').replace('{n}', formatCompact(this.runCoins));
+      this.hud.showToast(isNewBest ? `${coinsText} · ${i18n.t('new_best_badge')}` : coinsText, 1300);
+      void this.prepareNextRun();
+      return;
+    }
+
     const unlockData = this.pendingBiomeUnlock;
     this.pendingBiomeUnlock = null;
     if (unlockData) {
@@ -1592,6 +1793,7 @@ class RicochetMinerApp {
     PlatformSDK.clearAllBanners();
     const shouldTryMidgame =
       !this.skipNextMidgameBreak &&
+      this.runElapsedS >= AD_CONFIG.MIDGAME_MIN_RUN_S &&
       PlatformSDK.canShowRewardedAds() &&
       this.monetization.canShowMidgameAd();
     this.skipNextMidgameBreak = false;
@@ -1913,8 +2115,11 @@ class RicochetMinerApp {
     const bossPct = ((currentDepth - bossStart) / bossSpan) * 100;
     const bossNear = bossEnd - currentDepth <= 15;
     const nextBiomeNum = Math.min(6, selectedBiome.index + 2);
-    const bossText =
-      selectedBiome.index >= ASCENSION_CONFIG.FINAL_BIOME_INDEX
+    const gateDestroyed =
+      selectedBiome.index === this.save.unlockedBiomeIndex ? bossGateDestroyedFraction(this.save) : 0;
+    const bossText = gateDestroyed > 0.01 && this.stateMachine.state !== 'RUNNING'
+      ? i18n.t('goal_boss_fmt').replace('{pct}', String(Math.min(99, Math.floor(gateDestroyed * 100))))
+      : selectedBiome.index >= ASCENSION_CONFIG.FINAL_BIOME_INDEX
         ? `${Math.floor(currentDepth)}m / ${ASCENSION_CONFIG.FINAL_GATE_DEPTH_M}m (${i18n.t('boss_gate')})`
         : i18n
             .t('boss_progress_fmt')
@@ -1991,6 +2196,9 @@ class RicochetMinerApp {
     });
 
     this.updateSlamCoach();
+    this.updateQuickDock();
+    this.updateFrenzyOverlay();
+    this.checkDroneAnnouncement();
 
     this.renderer.render(this.viewport.getLayout(), {
       cameraY: this.cameraY,
@@ -2164,6 +2372,7 @@ class RicochetMinerApp {
     const nowMs = PlatformSDK.getServerTimeMs();
     const latest = this.saveManager.peekStored(nowMs);
     if (latest) this.save = latest;
+    if (this.economy.isDroneUnlocked(this.save)) this.save.droneAnnounced = true;
     this.tabs.claim(nowMs);
     this.suspendedForOtherTab = false;
     if (this.otherTabOverlay) this.otherTabOverlay.style.display = 'none';

@@ -75,6 +75,8 @@ export interface SaveData {
   ftueDone: boolean;
   /** Successful Mag-Pulse activations ever; drives the "TAP TO SLAM!" coach prompt. */
   magPulseUses: number;
+  /** One-time "DRONE ONLINE!" announcement shown. */
+  droneAnnounced: boolean;
   lastActiveTimestamp: number;
 }
 
@@ -142,6 +144,7 @@ export function createDefaultSave(nowMs: number = Date.now()): SaveData {
     },
     ftueDone: false,
     magPulseUses: 0,
+    droneAnnounced: false,
     lastActiveTimestamp: nowMs,
   };
 }

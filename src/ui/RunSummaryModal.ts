@@ -1,8 +1,12 @@
 import { toRomanNumeral } from '../config/gameConfig';
 import { i18n } from '../i18n/translations';
 import { PlatformSDK } from '../sdk/PlatformSDK';
+import type { UpgradeId } from '../config/gameConfig';
+import type { NextGoal } from '../systems/NextGoal';
+import type { QuickUpgradeChip } from '../systems/QuickUpgrades';
 import { formatCompact, formatMeters } from '../utils/format';
 import { AdButton } from './AdButton';
+import { QuickUpgradeBar } from './QuickUpgradeBar';
 import { svgIcon } from './icons';
 import { UI_ICONS } from './uiAssets';
 
@@ -20,11 +24,20 @@ export interface RunSummaryOptions {
   onOpenShop: () => void;
   onDoubleAd: () => void;
   onExtraLaunchAd: () => void;
+  /** Concrete "one more run" goal shown under the stats. */
+  nextGoal?: NextGoal;
+  /** One-tap upgrades shown right above Launch Again (no shop round-trip). */
+  quick?: {
+    getChips: () => QuickUpgradeChip[];
+    onBuy: (id: UpgradeId) => boolean;
+    getAffordableCount: () => number;
+  };
 }
 
 export class RunSummaryModal {
   private backdrop: HTMLElement;
   private isOpen = false;
+  private refreshQuickFn: (() => void) | null = null;
   private lastOpts: RunSummaryOptions | null = null;
 
   constructor(root: HTMLElement) {
@@ -131,8 +144,55 @@ export class RunSummaryModal {
       this.hide();
       opts.onOpenShop();
     });
+    this.mountNextGoal(opts.nextGoal);
+    this.mountQuickUpgrades(opts);
     this.backdrop.querySelector('[data-act="double"]')?.addEventListener('click', opts.onDoubleAd);
     this.backdrop.querySelector('[data-act="extra"]')?.addEventListener('click', opts.onExtraLaunchAd);
+  }
+
+  private mountNextGoal(goal: NextGoal | undefined): void {
+    const statRow = this.backdrop.querySelector('.rm-stat-row');
+    if (!goal || !statRow?.parentElement) return;
+    const bar = document.createElement('div');
+    bar.className = `rm-goal-bar rm-goal-${goal.kind}`;
+    const fill = document.createElement('div');
+    fill.className = 'rm-goal-fill';
+    fill.style.width = `${Math.round(goal.progress * 100)}%`;
+    const text = document.createElement('div');
+    text.className = 'rm-goal-text';
+    text.textContent = goal.text;
+    bar.append(fill, text);
+    statRow.parentElement.insertBefore(bar, statRow.nextSibling);
+  }
+
+  private mountQuickUpgrades(opts: RunSummaryOptions): void {
+    const quick = opts.quick;
+    const relaunch = this.backdrop.querySelector('[data-act="relaunch"]');
+    const buttonsRow = relaunch?.parentElement;
+    if (!quick || !buttonsRow?.parentElement) return;
+    const bar = new QuickUpgradeBar((id) => {
+      if (!quick.onBuy(id)) return;
+      bar.render(quick.getChips());
+      bar.flash(id);
+      const badge = this.backdrop.querySelector('[data-act="shop"] .rm-badge-count') as HTMLElement | null;
+      const n = quick.getAffordableCount();
+      if (badge) {
+        badge.textContent = String(n);
+        badge.style.display = n > 0 ? '' : 'none';
+      }
+    });
+    bar.render(quick.getChips());
+    buttonsRow.parentElement.insertBefore(bar.el, buttonsRow);
+    this.refreshQuickFn = () => bar.render(quick.getChips());
+  }
+
+  /** Re-render the quick chips after a purchase made elsewhere (e.g. 1-6 hotkeys). */
+  refreshQuick(): void {
+    if (this.isOpen) this.refreshQuickFn?.();
+  }
+
+  isShowing(): boolean {
+    return this.isOpen;
   }
 
   hide(): void {

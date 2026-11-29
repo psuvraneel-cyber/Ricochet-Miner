@@ -22,6 +22,8 @@ export interface InputCallbacks {
   onActiveMagPulse?: () => void;
   onActiveOverclock?: () => void;
   onQuickRelaunch: () => void;
+  /** Space/Enter outside aiming & flight (e.g. "Launch Again" on the run summary). Return true if handled. */
+  onConfirm?: () => boolean;
   onToggleMute: () => void;
   onTogglePause: () => void;
   onBuyUpgradeSlot: (slotIndex: number) => void;
@@ -329,6 +331,10 @@ export class InputManager {
         this.callbacks.onActiveOverclock?.();
         return;
       }
+    }
+
+    if ((e.code === 'Space' || e.code === 'Enter') && !this.callbacks.canAim() && this.callbacks.onConfirm?.()) {
+      return;
     }
 
     if (!this.callbacks.canAim()) return;

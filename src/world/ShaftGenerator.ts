@@ -1,6 +1,8 @@
 import {
   ASCENSION_CONFIG,
   BIOMES,
+  BOSS_CORE_HP_SCALE_BY_BIOME,
+  FIRST_VAULT_DEPTH_M,
   PHYSICS_CONFIG,
   VAULT_INTERVAL_METERS,
   calcBlockHP,
@@ -17,6 +19,8 @@ export interface ShaftGeneratorOptions {
   unlockedBiomeIndex: number;
   ascensionTier?: number;
   seed?: number;
+  /** Spawn the guaranteed TNT/gold starter cluster below the turret (default true). */
+  ftueCluster?: boolean;
 }
 
 export class ShaftGenerator {
@@ -60,7 +64,8 @@ export class ShaftGenerator {
     const { tntChance, bumperChance } = calcLuckWeights(this.options.luckLevel);
 
     // Reserve top 3 rows of chunk 0 for launcher clearance, and keep Row 3 completely empty on Run 1 FTUE
-    const isFirstRunFtueChunk = chunkIndex === 0 && this.options.baseRowOffset === 0;
+    const ftue = this.options.ftueCluster !== false;
+    const isFirstRunFtueChunk = ftue && chunkIndex === 0 && this.options.baseRowOffset === 0;
     const firstPlayableRow = chunkIndex === 0 ? (isFirstRunFtueChunk ? 4 : 3) : startRow;
 
     for (let row = firstPlayableRow; row <= endRow; row++) {
@@ -89,7 +94,7 @@ export class ShaftGenerator {
       }
 
       // Guaranteed FTUE Run-1 TNT + Gold cluster right below launcher in chunk 0
-      if (chunkIndex === 0 && this.options.baseRowOffset === 0 && row >= 4 && row <= 6) {
+      if (isFirstRunFtueChunk && row >= 4 && row <= 6) {
         this.spawnFtueRow(row, depthMeters, biome.index, entities);
         continue;
       }
@@ -98,7 +103,8 @@ export class ShaftGenerator {
       const prevDepth = (globalRow - 1) * PHYSICS_CONFIG.METERS_PER_ROW;
       const isVaultRow =
         globalRow > 8 &&
-        Math.floor(depthMeters / VAULT_INTERVAL_METERS) > Math.floor(prevDepth / VAULT_INTERVAL_METERS);
+        (Math.floor(depthMeters / VAULT_INTERVAL_METERS) > Math.floor(prevDepth / VAULT_INTERVAL_METERS) ||
+          (depthMeters >= FIRST_VAULT_DEPTH_M && prevDepth < FIRST_VAULT_DEPTH_M));
 
       if (isVaultRow) {
         const vaultCol = this.rng.int(2, PHYSICS_CONFIG.GRID_COLS - 4);
@@ -190,12 +196,16 @@ export class ShaftGenerator {
   private spawnBossGate(row: number, depthMeters: number, biomeIndex: number, entities: BlockEntity[]): void {
     const coreCols = [1, 4, 7];
     const savedHps = this.options.bossGateHpByBiome[biomeIndex];
-    const fullCoreHp = calcBlockHP(depthMeters, 'boss_core', this.options.ascensionTier ?? 0);
+    const hpScale = BOSS_CORE_HP_SCALE_BY_BIOME[biomeIndex] ?? 1;
+    const fullCoreHp = Math.max(1, Math.floor(calcBlockHP(depthMeters, 'boss_core', this.options.ascensionTier ?? 0) * hpScale));
 
     for (let col = 0; col < PHYSICS_CONFIG.GRID_COLS; col++) {
       const coreIdx = coreCols.indexOf(col);
       if (coreIdx !== -1) {
-        const hp = savedHps && typeof savedHps[coreIdx] === 'number' ? savedHps[coreIdx] : fullCoreHp;
+        // -1 is ProgressionSystem's "never hit" sentinel: such a core is untouched (full HP),
+        // not destroyed (previously it spawned as indestructible armor, deleting the core).
+        const saved = savedHps?.[coreIdx];
+        const hp = typeof saved === 'number' && saved >= 0 ? Math.min(saved, fullCoreHp) : fullCoreHp;
         if (hp > 0) {
           const core = this.createBlock('boss_core', col, row, depthMeters, biomeIndex);
           core.hp = hp;

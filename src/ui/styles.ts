@@ -144,6 +144,167 @@ export function injectGameStyles(): void {
       opacity: 0.45;
       cursor: not-allowed;
     }
+    .rm-quick-bar {
+      display: flex;
+      gap: 6px;
+      justify-content: center;
+      pointer-events: auto;
+    }
+    .rm-quick-row {
+      flex-wrap: nowrap;
+      width: 100%;
+    }
+    .rm-quick-column {
+      flex-direction: column;
+      align-items: stretch;
+    }
+    .rm-quick-chip {
+      flex: 1 1 0;
+      min-width: 0;
+      min-height: 48px;
+      padding: 5px 7px;
+      gap: 5px;
+      justify-content: flex-start;
+      overflow: hidden;
+    }
+    .rm-quick-chip.unaffordable {
+      filter: grayscale(0.35) brightness(0.85);
+      cursor: default;
+    }
+    .rm-quick-chip.rm-quick-spike {
+      border-color: #fde047;
+    }
+    .rm-quick-icon {
+      width: 26px;
+      height: 26px;
+      object-fit: contain;
+      flex-shrink: 0;
+    }
+    .rm-quick-col {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      min-width: 0;
+      line-height: 1.1;
+    }
+    .rm-quick-delta {
+      font-size: 12px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 100%;
+    }
+    .rm-quick-cost {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      font-size: 12px;
+      color: #fde68a;
+    }
+    .rm-quick-coin {
+      width: 13px;
+      height: 13px;
+      object-fit: contain;
+    }
+    .rm-quick-progress {
+      position: absolute;
+      left: 0;
+      bottom: 0;
+      height: 4px;
+      background: #fbbf24;
+      border-radius: 0 2px 0 10px;
+      pointer-events: none;
+    }
+    .rm-quick-key {
+      position: absolute;
+      top: 3px;
+      right: 5px;
+      font-size: 10px;
+      opacity: 0.75;
+      color: #fde68a;
+    }
+    .rm-quick-bar.rm-quick-dock {
+      position: absolute;
+      left: 8px;
+      right: 8px;
+      z-index: 12;
+      width: auto;
+    }
+    .rm-quick-bar.rm-quick-dock.rm-quick-dock-desktop {
+      right: auto;
+      left: 12px;
+      bottom: 16px;
+      flex-direction: column;
+      align-items: stretch;
+      width: clamp(156px, calc(var(--rm-shaft-x, 220px) - 24px), 206px);
+    }
+    .rm-quick-dock-desktop .rm-quick-chip {
+      flex: 0 0 auto;
+      min-height: 40px;
+      padding-right: 18px;
+    }
+    .rm-goal-bar {
+      position: relative;
+      width: 100%;
+      border: 2.5px solid #1a1310;
+      border-radius: 12px;
+      background: #1e1612;
+      overflow: hidden;
+      min-height: 30px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .rm-goal-fill {
+      position: absolute;
+      left: 0;
+      top: 0;
+      bottom: 0;
+      background: linear-gradient(90deg, #d97706 0%, #fbbf24 100%);
+      opacity: 0.55;
+    }
+    .rm-goal-bar.rm-goal-boss .rm-goal-fill {
+      background: linear-gradient(90deg, #b91c1c 0%, #f97316 100%);
+    }
+    .rm-goal-text {
+      position: relative;
+      font-family: 'Lilita One', 'Fredoka', system-ui, sans-serif;
+      font-size: 13px;
+      color: #fffbeb;
+      text-shadow: 0 2px 0 #1a1310;
+      padding: 4px 10px;
+      text-align: center;
+    }
+    .rm-frenzy {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      z-index: 11;
+      box-shadow: inset 0 0 46px 10px rgba(249, 115, 22, 0.75);
+      animation: rmFrenzyPulse 0.5s ease-in-out infinite alternate;
+    }
+    .rm-frenzy-pill {
+      position: absolute;
+      left: 50%;
+      top: calc(var(--rm-top-offset, 0px) + 10px);
+      transform: translateX(-50%);
+      border-color: #f97316;
+      color: #fed7aa;
+      font-weight: 900;
+      white-space: nowrap;
+    }
+    @keyframes rmFrenzyPulse {
+      from { box-shadow: inset 0 0 34px 6px rgba(249, 115, 22, 0.55); }
+      to { box-shadow: inset 0 0 64px 16px rgba(253, 224, 71, 0.85); }
+    }
+    .rm-quick-pop {
+      animation: rmQuickPop 0.28s ease-out;
+    }
+    @keyframes rmQuickPop {
+      0% { transform: scale(1); }
+      40% { transform: scale(1.1); filter: brightness(1.35); }
+      100% { transform: scale(1); }
+    }
     .rm-badge-count {
       position: absolute;
       top: -7px;

@@ -195,13 +195,17 @@ export const SKILL_CONFIG = {
   BOSS_WEAKPOINT_CRIT_MULT: 2.0,
   BOSS_PHASE2_HP_RATIO: 0.5,
   BOSS_SHARD_INTERVAL_S: 3.0,
-  DRONE_FREE_UNLOCK_DEPTH_M: 100,
+  DRONE_FREE_UNLOCK_DEPTH_M: 75,
 } as const;
 
 export const TNT_BASE_RADIUS_TILES = 2.5;
 export const TNT_DAMAGE_MULT = 3.5;
 export const LASER_DAMAGE_MULT = 2.5;
 export const VAULT_INTERVAL_METERS = 50;
+/** First vault (Relic Draft) arrives early so the perk loop shows up inside minute 1. */
+export const FIRST_VAULT_DEPTH_M = 25;
+/** Per-biome Boss Gate core HP scale: Biome 1's gate lands before the 5-6 min churn cliff. */
+export const BOSS_CORE_HP_SCALE_BY_BIOME: readonly number[] = [0.6, 1, 1, 1, 1, 1];
 export const PRESTIGE_UNLOCK_DEPTH_M = 1300;
 export const PRESTIGE_BONUS_PER_LEVEL = 0.5;
 
@@ -392,8 +396,8 @@ export const UPGRADES: readonly UpgradeSpec[] = [
     id: 'damage',
     nameKey: 'upg_damage',
     descKey: 'upg_damage_desc',
-    baseCost: 25,
-    growthRate: 1.32,
+    baseCost: 15,
+    growthRate: 1.3,
     maxLevel: 64,
     icon: 'pickaxe',
   },
@@ -410,8 +414,9 @@ export const UPGRADES: readonly UpgradeSpec[] = [
     id: 'multiorb',
     nameKey: 'upg_multiorb',
     descKey: 'upg_multiorb_desc',
-    baseCost: 480,
-    growthRate: 1.56,
+    // v1.1: 2nd blade by ~run 3-4 (was 480 -> ~minute 10 for an average player)
+    baseCost: 90,
+    growthRate: 1.65,
     maxLevel: 16,
     icon: 'orb',
   },
@@ -832,7 +837,7 @@ export function calcDrillDamage(
 }
 
 export function calcMaxBounces(level: number): number {
-  return 8 + 2 * (Math.max(1, level) - 1);
+  return 10 + 2 * (Math.max(1, level) - 1);
 }
 
 export function calcMultiOrbCount(level: number): number {
@@ -840,7 +845,12 @@ export function calcMultiOrbCount(level: number): number {
 }
 
 export function calcOrbRadius(level: number): number {
-  return 14 + 0.75 * (Math.max(1, level) - 1);
+  // Visible growth early: +1px bonus per level on top of the base slope up to +6px (Lv7),
+  // then the bonus fades out by Lv21 so late-game radii match the original curve
+  // (bigger late blades measurably slowed deep-biome progression in the autonomous playtest).
+  const l = Math.max(1, level) - 1;
+  const earlyBonus = l <= 6 ? l : Math.max(0, 6 - ((l - 6) * 6) / 14);
+  return 14 + 0.75 * l + earlyBonus;
 }
 
 export function calcTntRadiusPx(orbSizeLevel: number): number {
@@ -858,5 +868,5 @@ export function calcLuckWeights(luckLevel: number): { tntChance: number; bumperC
 
 export function calcOreValueMultiplier(level: number): number {
   const l = Math.max(1, level) - 1;
-  return 1 + 0.16 * l;
+  return 1 + 0.2 * l;
 }
