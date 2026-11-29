@@ -51,6 +51,8 @@ export class HUDController {
   private loginDotEl: HTMLElement;
   private elevatorBtn: HTMLButtonElement;
   private toastEl: HTMLElement;
+  private slamPromptEl: HTMLDivElement;
+  private touchInput = false;
   private toastTimer: number | null = null;
   private arcadeConsole: HTMLElement;
   private runningBar: HTMLElement;
@@ -171,14 +173,14 @@ export class HUDController {
         <img src="${UI_ICONS.skillMagpulse}" class="rm-skill-ico" alt="" />
         <span class="rm-skill-col">
           <span data-lbl="magpulse">${i18n.t('skill_magpulse')}</span>
-          <span class="rm-skill-sub" data-hud="magpulse-lbl">[SPACE]</span>
+          <span class="rm-skill-sub" data-hud="magpulse-lbl">${i18n.t('ready_short')}</span>
         </span>
       </button>
       <button class="rm-btn rm-skill-btn rm-skill-overclock" data-interactive="true" data-hud="overclock">
         <img src="${UI_ICONS.skillOverclock}" class="rm-skill-ico" alt="" />
         <span class="rm-skill-col">
           <span data-lbl="overclock">${i18n.t('skill_overclock')}</span>
-          <span class="rm-skill-sub" data-hud="overclock-lbl">READY [E]</span>
+          <span class="rm-skill-sub" data-hud="overclock-lbl">${i18n.t('ready_short')}</span>
         </span>
       </button>
       <button class="rm-btn" data-interactive="true" data-hud="speed">${svgIcon('fastForward')} <span data-lbl="speed">${i18n.t('fast_forward')}</span></button>
@@ -196,6 +198,13 @@ export class HUDController {
     this.overclockBtn.addEventListener('click', callbacks.onOverclock);
     this.speedBtn.addEventListener('click', callbacks.onToggleSpeed);
     this.recallBtn.addEventListener('click', callbacks.onRecall);
+
+    // In-world "TAP TO SLAM!" coach ring that follows the blade until Mag-Pulse is discovered
+    this.slamPromptEl = document.createElement('div');
+    this.slamPromptEl.className = 'rm-slam-prompt';
+    this.slamPromptEl.style.display = 'none';
+    this.slamPromptEl.innerHTML = `<div class="rm-slam-ring"></div><div class="rm-pill rm-slam-text"></div>`;
+    this.root.appendChild(this.slamPromptEl);
 
     // Right-Flank Arcade Console (Desktop) / Compact Bottom Dock (Mobile)
     this.arcadeConsole = document.createElement('div');
@@ -397,7 +406,8 @@ export class HUDController {
     const magRatio = magCd > 0 ? Math.min(1, magCd / magMax) : 0;
     this.magPulseSweepEl.style.opacity = magCd > 0 ? '1' : '0';
     this.magPulseSweepEl.style.background = `conic-gradient(rgba(10,12,18,0.78) ${(magRatio * 360).toFixed(0)}deg, transparent 0deg)`;
-    this.magPulseLblEl.textContent = magCd > 0 ? `${magCd.toFixed(1)}s` : '[SPACE]';
+    this.magPulseLblEl.textContent =
+      magCd > 0 ? `${magCd.toFixed(1)}s` : this.touchInput ? i18n.t('ready_short') : '[SPACE]';
     this.magPulseBtn.disabled = magCd > 0;
     this.magPulseBtn.classList.toggle('ready', magCd <= 0);
 
@@ -409,7 +419,7 @@ export class HUDController {
       this.overclockBtn.classList.add('active');
       this.overclockBtn.classList.remove('ready');
     } else if (ocCharges > 0) {
-      this.overclockStatusEl.textContent = `${i18n.t('ready_short')} [E]`;
+      this.overclockStatusEl.textContent = this.touchInput ? i18n.t('ready_short') : `${i18n.t('ready_short')} [E]`;
       this.overclockBtn.disabled = false;
       this.overclockBtn.classList.remove('active');
       this.overclockBtn.classList.add('ready');
@@ -433,6 +443,24 @@ export class HUDController {
     } else {
       this.perkStripEl.style.display = 'none';
     }
+  }
+
+  /** Touch devices get no keyboard hints ([SPACE]/[E] mean nothing on a phone). */
+  setTouchInput(touch: boolean): void {
+    this.touchInput = touch;
+  }
+
+  updateSlamPrompt(visible: boolean, screenX: number = 0, screenY: number = 0): void {
+    if (!visible) {
+      if (this.slamPromptEl.style.display !== 'none') this.slamPromptEl.style.display = 'none';
+      return;
+    }
+    const text = i18n.t(this.touchInput ? 'tap_to_slam' : 'press_to_slam');
+    const textEl = this.slamPromptEl.querySelector('.rm-slam-text') as HTMLElement;
+    if (textEl.textContent !== text) textEl.textContent = text;
+    this.slamPromptEl.style.display = 'block';
+    this.slamPromptEl.style.left = `${Math.round(screenX)}px`;
+    this.slamPromptEl.style.top = `${Math.round(screenY)}px`;
   }
 
   showToast(message: string, durationMs: number = 2200): void {

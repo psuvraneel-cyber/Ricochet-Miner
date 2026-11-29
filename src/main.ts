@@ -10,6 +10,7 @@ import {
   type ArtifactId,
   type UpgradeId,
 } from './config/gameConfig';
+import { installCrashReporter, recordCrash, showFatalRetryScreen } from './core/CrashReporter';
 import { GameLoop } from './core/GameLoop';
 import { InputManager, type AimFeedback } from './core/InputManager';
 import { StateMachine } from './core/StateMachine';
@@ -38,7 +39,7 @@ import { SkinSystem } from './systems/SkinSystem';
 import { AchievementsModal } from './ui/AchievementsModal';
 import { AscensionVictoryModal } from './ui/AscensionVictoryModal';
 import { DebugOverlay } from './ui/DebugOverlay';
-import { FTUEOverlay } from './ui/FTUEOverlay';
+import { FTUEOverlay, FTUE_TARGET_WORLD } from './ui/FTUEOverlay';
 import { HUDController } from './ui/HUDController';
 import { PerkDraftModal } from './ui/PerkDraftModal';
 import { RetentionModals } from './ui/RetentionModals';
@@ -53,6 +54,15 @@ import type { BlockEntity, CoinDrop, CompanionDroneState, Orb } from './world/En
 import { ShaftGenerator } from './world/ShaftGenerator';
 
 const COIN_POOL_SIZE = 96;
+const FIRST_RUN_AIM_ASSIST_DEG = 15;
+const FIRST_RUN_PAYOUT_FLOOR = 40;
+const RUN_AUTOSAVE_INTERVAL_S = 10;
+// Dead-time killers (seconds of sim time without a damaging block hit / break)
+const AUTO_SPEED_2X_IDLE_S = 3;
+const AUTO_SPEED_3X_IDLE_S = 6;
+const AUTO_RECALL_IDLE_S = 12;
+const SLAM_COACH_MAX_USES = 2;
+const SLAM_COACH_DELAY_S = 0.8;
 
 class RicochetMinerApp {
   private canvas: HTMLCanvasElement;
@@ -154,6 +164,9 @@ class RicochetMinerApp {
   private bossShardTimerS = 0;
   private bossPhase2Active = false;
   private playerName: string | null = null;
+  private runAutosaveTimerS = 0;
+  private userSpeedMult = 1;
+  private lastProgressRunS = 0;
 
   constructor() {
     injectGameStyles();
@@ -217,6 +230,8 @@ class RicochetMinerApp {
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'hidden') {
           PlatformSDK.gameplayStop();
+          // Mobile OS may discard a backgrounded tab: never lose in-flight run coins
+          this.persistSave(true);
         } else if (
           this.hasStartedGameplayOnce &&
           (this.stateMachine.state === 'AIMING' || this.stateMachine.state === 'RUNNING')
@@ -224,6 +239,10 @@ class RicochetMinerApp {
           PlatformSDK.gameplayStart();
         }
       });
+    }
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', () => this.persistSave(true));
     }
 
     PlatformSDK.setAdLifecycleCallbacks({
@@ -280,6 +299,8 @@ class RicochetMinerApp {
 
     this.stateMachine.transition('AIMING');
     this.titleOverlay.hideImmediate();
+    this.ftue.setTouchInput(this.isTouchInput());
+    this.hud.setTouchInput(this.isTouchInput());
     this.ftue.setAimMode(this.save.settings.aimMode);
     this.ftue.updateLayout(this.viewport.getLayout());
     this.ftue.setVisible(!this.save.ftueDone);
@@ -373,6 +394,7 @@ class RicochetMinerApp {
         this.save.settings.aimMode =
           this.save.settings.aimMode === 'slingshot' ? 'direct' : 'slingshot';
         this.save.settings.aimModeUserSet = true;
+        this.ftue.setAimMode(this.save.settings.aimMode);
         this.audio.playClick();
         this.aimAngleRad = null;
         this.trajectoryDots = [];
@@ -384,27 +406,12 @@ class RicochetMinerApp {
         this.persistSave();
       },
       onToggleSpeed: () => {
-        const next = this.loop.getSpeedMultiplier() > 1 ? 1 : 2;
-        this.loop.setSpeedMultiplier(next);
+        // Remembered for the session instead of resetting to 1x on every launch
+        this.userSpeedMult = this.userSpeedMult > 1 ? 1 : 2;
+        this.loop.setSpeedMultiplier(this.userSpeedMult);
         this.audio.playClick();
       },
-      onRecall: () => {
-        this.audio.playRecall();
-        for (const orb of this.orbs) {
-          if (orb.alive) {
-            this.particles.emitSparks(orb.x, orb.y, 10, '#fde047');
-            orb.alive = false;
-          }
-        }
-        for (let i = 0; i < this.coins.length; i++) {
-          const c = this.coins[i];
-          if (c.alive) {
-            c.magnetized = true;
-            c.life = Math.min(c.life, 0.45);
-          }
-        }
-        this.pendingVolleyOrbs = 0;
-      },
+      onRecall: () => this.recallAllOrbs(),
       onOpenShop: () => this.openShop(),
       onOpenAchievements: () => this.openAchievements(false),
       onOpenQuests: () => {
@@ -568,7 +575,7 @@ class RicochetMinerApp {
           this.save.ftueDone = true;
           this.ftue.setVisible(false);
         }
-        this.launchVolley(angleRad);
+        this.launchVolley(this.applyFirstRunAimAssist(angleRad));
       },
       onActiveMagPulse: () => this.activateMagPulse(),
       onActiveOverclock: () => this.activateOverclock(),
@@ -619,6 +626,9 @@ class RicochetMinerApp {
         this.particles.emitSparks(x, y, 5, '#38bdf8');
       },
       onBlockHit: (orb, block, _dmg, cleaved, meta) => {
+        if (block.kind !== 'boss_armor') {
+          this.lastProgressRunS = this.runElapsedS;
+        }
         const cx = block.x + block.width * 0.5;
         const cy = block.y + block.height * 0.5;
         const mat = this.toSfxMaterial(block);
@@ -652,6 +662,7 @@ class RicochetMinerApp {
       onBlockDestroyed: (block, coins, isTnt, isVault) => {
         const cx = block.x + block.width * 0.5;
         const cy = block.y + block.height * 0.5;
+        this.lastProgressRunS = this.runElapsedS;
         this.runCoins += coins;
         this.runBlocksSmashed += 1;
         this.save.coins += coins;
@@ -809,6 +820,7 @@ class RicochetMinerApp {
         this.floatingText.spawn(to.x + 28, to.y, '+2 WARP!', '#a3e635', 1.15);
       },
       onBossCoreDamaged: (biomeIndex, coreIndex, hpLeft) => {
+        this.lastProgressRunS = this.runElapsedS;
         this.progression.recordBossCoreDamage(this.save, biomeIndex, coreIndex, hpLeft);
       },
       onBossGateBroken: (biomeIndex) => {
@@ -871,6 +883,68 @@ class RicochetMinerApp {
     });
   }
 
+  /** Coach ring on the deepest blade until the player has slammed twice. */
+  private updateSlamCoach(): void {
+    const show =
+      this.stateMachine.state === 'RUNNING' &&
+      (this.save.magPulseUses ?? 0) < SLAM_COACH_MAX_USES &&
+      this.magPulseCooldownS <= 0 &&
+      this.runElapsedS >= SLAM_COACH_DELAY_S;
+    if (!show) {
+      this.hud.updateSlamPrompt(false);
+      return;
+    }
+    let lead: Orb | null = null;
+    for (const o of this.orbs) {
+      if (o.alive && (!lead || o.y > lead.y)) lead = o;
+    }
+    if (!lead) {
+      this.hud.updateSlamPrompt(false);
+      return;
+    }
+    const layout = this.viewport.getLayout();
+    const sx = layout.shaftX + lead.x * layout.scale;
+    const sy = layout.topOffsetPx + (lead.y - this.cameraY) * layout.scale;
+    this.hud.updateSlamPrompt(true, sx, Math.min(layout.cssHeight - 120, Math.max(layout.topOffsetPx + 40, sy)));
+  }
+
+  private recallAllOrbs(): void {
+    this.audio.playRecall();
+    for (const orb of this.orbs) {
+      if (orb.alive) {
+        this.particles.emitSparks(orb.x, orb.y, 10, '#fde047');
+        orb.alive = false;
+      }
+    }
+    for (let i = 0; i < this.coins.length; i++) {
+      const c = this.coins[i];
+      if (c.alive) {
+        c.magnetized = true;
+        c.life = Math.min(c.life, 0.45);
+      }
+    }
+    this.pendingVolleyOrbs = 0;
+  }
+
+  /**
+   * Auto hyper-speed: when blades stop damaging blocks, ramp 2x -> 3x so trailing bounces feel
+   * frenetic, then auto-recall with a coin vacuum instead of minutes of idle pinball.
+   */
+  private updateDeadTimeEscalation(): void {
+    const idle = this.runElapsedS - this.lastProgressRunS;
+    const target = idle >= AUTO_SPEED_3X_IDLE_S ? 3 : idle >= AUTO_SPEED_2X_IDLE_S ? 2 : 1;
+    const desired = Math.max(this.userSpeedMult, target);
+    if (this.loop.getSpeedMultiplier() !== desired) {
+      this.loop.setSpeedMultiplier(desired);
+    }
+    if (idle >= AUTO_RECALL_IDLE_S && this.pendingVolleyOrbs <= 0 && this.victorySlowMoTimer <= 0) {
+      this.lastProgressRunS = this.runElapsedS;
+      const midX = PHYSICS_CONFIG.SHAFT_WIDTH * 0.5;
+      this.floatingText.spawn(midX, this.cameraY + 220, i18n.t('shaft_cleared'), '#fde047', 1.3);
+      this.recallAllOrbs();
+    }
+  }
+
   private toSfxMaterial(block: BlockEntity): SfxMaterial {
     if (block.kind === 'strata' && block.biomeIndex === 1) return 'crystal';
     switch (block.kind) {
@@ -908,6 +982,7 @@ class RicochetMinerApp {
       return;
     }
     this.magPulseCooldownS = this.economy.getMagPulseCooldownS(this.save);
+    this.save.magPulseUses = (this.save.magPulseUses ?? 0) + 1;
     this.audio.playMagPulse();
     this.juice.triggerShake(5);
     const pulses = this.physics.triggerMagPulseSlam(
@@ -993,6 +1068,7 @@ class RicochetMinerApp {
       ascensionTier: this.save.ascensionTier,
     });
     this.generator.ensureChunksUpToRow(24, this.entities);
+    this.renderer.prefetchForBiome(this.progression.getSelectedBiome(this.save).index, this.save.equippedSkin);
   }
 
   private launchVolley(angleRad: number): void {
@@ -1003,12 +1079,14 @@ class RicochetMinerApp {
     this.trajectoryImpact = null;
     this.trajectorySecondImpact = null;
     this.stateMachine.transition('RUNNING');
-    this.loop.setSpeedMultiplier(1);
+    this.loop.setSpeedMultiplier(this.userSpeedMult);
+    this.lastProgressRunS = 0;
     this.runCoins = 0;
     this.runStartBestDepthM = this.save.maxDepthMeters;
     const selectedStartDepth = this.progression.getSelectedBiome(this.save).startDepthM;
     this.runMaxDepthM = selectedStartDepth;
     this.runElapsedS = 0;
+    this.runAutosaveTimerS = 0;
     this.isFullShaftRun = selectedStartDepth === 0;
     this.runBlocksSmashed = 0;
     this.runMaxCombo = 0;
@@ -1113,6 +1191,12 @@ class RicochetMinerApp {
     if (this.stateMachine.state !== 'RUNNING') return;
 
     this.runElapsedS += dt;
+    this.runAutosaveTimerS += dt;
+    if (this.runAutosaveTimerS >= RUN_AUTOSAVE_INTERVAL_S) {
+      // Coins are credited to save.coins live; checkpoint so a crash mid-run loses <= 10s
+      this.runAutosaveTimerS = 0;
+      this.persistSave();
+    }
     if (this.juice.consumeHitStop(dt)) {
       this.juice.update(dt);
       return;
@@ -1320,6 +1404,9 @@ class RicochetMinerApp {
     this.particles.update(simDt);
     this.floatingText.update(simDt);
     this.juice.update(simDt);
+    if (anyAlive) {
+      this.updateDeadTimeEscalation();
+    }
 
     if (
       (this.pendingVictoryTier !== null && this.victorySlowMoTimer <= 0) ||
@@ -1332,6 +1419,15 @@ class RicochetMinerApp {
   private finishRun(): void {
     this.loop.setSpeedMultiplier(1);
     PlatformSDK.gameplayStop();
+    if (this.save.runsCompleted === 0 && this.runCoins < FIRST_RUN_PAYOUT_FLOOR) {
+      // Guarantee the very first run always affords the first upgrade
+      const bonus = FIRST_RUN_PAYOUT_FLOOR - this.runCoins;
+      this.runCoins += bonus;
+      this.save.coins += bonus;
+      this.save.totalCoinsEarned += bonus;
+      this.audio.playCoin(PHYSICS_CONFIG.SHAFT_WIDTH * 0.5);
+      this.hud.showToast(`${i18n.t('first_dig_bonus')} +${bonus}`, 1800);
+    }
     this.save.runsCompleted += 1;
     this.save.stats.runsCompleted += 1;
     this.retention.recordQuestProgress(this.save, 'runsCompleted', 1);
@@ -1869,6 +1965,8 @@ class RicochetMinerApp {
       supportsLeaderboard: PlatformSDK.supportsLeaderboards(),
     });
 
+    this.updateSlamCoach();
+
     this.renderer.render(this.viewport.getLayout(), {
       cameraY: this.cameraY,
       baseDepthMeters: selectedBiome.startDepthM,
@@ -1905,9 +2003,30 @@ class RicochetMinerApp {
   }
 
   private getDefaultAimModeForDevice(): 'slingshot' | 'direct' {
-    const dev = PlatformSDK.getDeviceType();
-    if (dev === 'mobile' || dev === 'tablet') return 'slingshot';
+    // v1.1: touch-to-aim (tap or drag toward the target, release to fire) on every device.
+    // Slingshot remains an opt-in setting; its drag-down cancel made tap/drag-toward-target do nothing.
     return 'direct';
+  }
+
+  private isTouchInput(): boolean {
+    const dev = PlatformSDK.getDeviceType();
+    if (dev === 'mobile' || dev === 'tablet') return true;
+    try {
+      return typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Run-1 only: gently bend a sloppy first shot toward the guaranteed FTUE TNT cluster. */
+  private applyFirstRunAimAssist(angleRad: number): number {
+    if (this.save.runsCompleted > 0) return angleRad;
+    const pivotX = PHYSICS_CONFIG.SHAFT_WIDTH * 0.5;
+    const pivotY = PHYSICS_CONFIG.LAUNCHER_Y + PHYSICS_CONFIG.MUZZLE_PIVOT_OFFSET_Y;
+    const target = Math.atan2(FTUE_TARGET_WORLD.y - pivotY, FTUE_TARGET_WORLD.x - pivotX);
+    const maxBend = (FIRST_RUN_AIM_ASSIST_DEG * Math.PI) / 180;
+    const delta = Math.max(-maxBend, Math.min(maxBend, target - angleRad));
+    return angleRad + delta;
   }
 
   private resumeToAiming(): void {
@@ -1956,11 +2075,27 @@ class RicochetMinerApp {
     this.hud.showToast(reason === 'skipped' ? i18n.t('ad_incomplete') : i18n.t('ad_unavailable'));
   }
 
-  private persistSave(): void {
-    const json = this.saveManager.saveLocal(this.save);
-    void PlatformSDK.saveCloudData(json);
+  private persistSave(markActive: boolean = false): void {
+    try {
+      if (markActive) {
+        this.save.lastActiveTimestamp = PlatformSDK.getServerTimeMs();
+      }
+      const json = this.saveManager.saveLocal(this.save);
+      PlatformSDK.saveCloudData(json).catch((err) => recordCrash('rejection', err));
+    } catch (err) {
+      recordCrash('error', err);
+    }
   }
 }
 
-const app = new RicochetMinerApp();
-void app.boot();
+installCrashReporter();
+try {
+  const app = new RicochetMinerApp();
+  app.boot().catch((err) => {
+    recordCrash('boot', err);
+    showFatalRetryScreen();
+  });
+} catch (err) {
+  recordCrash('boot', err);
+  showFatalRetryScreen();
+}

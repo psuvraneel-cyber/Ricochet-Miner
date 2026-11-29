@@ -140,6 +140,9 @@ export const PHYSICS_CONFIG = {
   CLEAVE_RATIO: 2,
   BUMPER_MAX_HITS: 5,
   BUMPER_BOUNCE_BONUS: 2,
+  BUMPER_BONUS_CAP_PER_ORB: 6,
+  /** Bumper refund cap + soft-contact watchdog apply in Quarry/Crystal/Magma; deeper gates need sustained refunds. */
+  BUMPER_CAP_BIOME_LIMIT: 3,
   MAX_ACTIVE_ORBS: 24,
   TRAJECTORY_DOTS: 14,
   CANCEL_DEADZONE_PX: 16,

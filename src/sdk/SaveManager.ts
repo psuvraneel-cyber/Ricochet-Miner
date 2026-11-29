@@ -55,6 +55,8 @@ export interface SaveData {
     day: number;
     lastClaimDate: string;
     claimedToday: boolean;
+    /** UTC day key for which `day` was last advanced (makes the daily sync idempotent). */
+    syncedDateKey?: string;
   };
   dailyQuests: {
     dateKey: string;
@@ -71,6 +73,8 @@ export interface SaveData {
     localeOverride?: string;
   };
   ftueDone: boolean;
+  /** Successful Mag-Pulse activations ever; drives the "TAP TO SLAM!" coach prompt. */
+  magPulseUses: number;
   lastActiveTimestamp: number;
 }
 
@@ -121,6 +125,7 @@ export function createDefaultSave(nowMs: number = Date.now()): SaveData {
       day: 1,
       lastClaimDate: '',
       claimedToday: false,
+      syncedDateKey: '',
     },
     dailyQuests: {
       dateKey: getUtcDayKey(nowMs),
@@ -136,6 +141,7 @@ export function createDefaultSave(nowMs: number = Date.now()): SaveData {
       aimModeUserSet: false,
     },
     ftueDone: false,
+    magPulseUses: 0,
     lastActiveTimestamp: nowMs,
   };
 }

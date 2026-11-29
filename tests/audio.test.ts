@@ -570,38 +570,45 @@ describe('Adaptive Music, Audio Mastering & Compliance', () => {
     expect(audio.getActiveVoiceCount()).toBeLessThanOrEqual(24);
   });
 
-  it('decodes all studio SFX & 4-biome BGM stems, routes Track B materials cleanly, and switches biome MP3 tracks', async () => {
-    globalThis.fetch = vi.fn(async () => ({
+  it('lazily decodes only the active biome BGM stem, decodes studio SFX in a bounded queue, and switches biome MP3 tracks', async () => {
+    const fetchMock = vi.fn(async () => ({
       ok: true,
       arrayBuffer: async () => new ArrayBuffer(16),
-    })) as unknown as typeof fetch;
+    }));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    // Flush all async fetch + decodeAudioData + worker-queue microtasks
+    const flush = async () => {
+      for (let i = 0; i < 600; i++) {
+        await Promise.resolve();
+      }
+    };
 
     const audio = new AudioEngine(false, false, false, 'high');
     audio.unlock();
-
-    // Flush all async fetch + decodeAudioData + Promise.all microtasks
-    for (let i = 0; i < 8; i++) {
-      await Promise.resolve();
-    }
+    await flush();
 
     const me = audio.getMusicEngine();
     expect(audio.getLoadedSampleCount()).toBeGreaterThanOrEqual(40);
-    expect(me.getLoadedTrackCount()).toBe(4);
+    // Mobile memory: only ONE decoded BGM stem is ever resident (was 4 = ~121 MB PCM)
+    expect(me.getLoadedTrackCount()).toBe(1);
     expect(me.isRunning()).toBe(true);
     expect(me.isUsingCustomTrack()).toBe(true);
 
-    // Biome -> studio MP3 resolution across all 6 biomes
+    // Biome -> studio MP3 resolution across all 6 biomes (decoded on demand, previous released)
     expect(me.getActiveTrackKey()).toBe('bgm_surface');
-    me.setBiome(1);
-    expect(me.getActiveTrackKey()).toBe('bgm_surface');
-    me.setBiome(2);
-    expect(me.getActiveTrackKey()).toBe('bgm_deep');
-    me.setBiome(3);
-    expect(me.getActiveTrackKey()).toBe('bgm_deep');
-    me.setBiome(4);
-    expect(me.getActiveTrackKey()).toBe('bgm_biome_5');
-    me.setBiome(5);
-    expect(me.getActiveTrackKey()).toBe('bgm_biome_6');
+    const expectations: Array<[number, string]> = [
+      [1, 'bgm_surface'],
+      [2, 'bgm_deep'],
+      [3, 'bgm_deep'],
+      [4, 'bgm_biome_5'],
+      [5, 'bgm_biome_6'],
+    ];
+    for (const [biome, key] of expectations) {
+      me.setBiome(biome);
+      await flush();
+      expect(me.getActiveTrackKey()).toBe(key);
+      expect(me.getLoadedTrackCount()).toBe(1);
+    }
 
     let fakePerfNow = 10_000;
     const perfSpy = vi.spyOn(performance, 'now').mockImplementation(() => fakePerfNow);

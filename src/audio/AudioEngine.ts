@@ -45,6 +45,7 @@ function pentatonicRate(step: number, semitoneOffset: number = 0): number {
 const SFX_DEFAULT_GAIN = 0.75;
 const MUSIC_DEFAULT_GAIN = 0.28;
 const MAX_ACTIVE_SFX_VOICES = 24;
+const SFX_DECODE_CONCURRENCY = 4;
 const DEFAULT_THROTTLE_MS = 50;
 
 interface ActiveVoiceEntry {
@@ -373,19 +374,24 @@ export class AudioEngine {
     }
     this.samplesPreloaded = true;
     const ctx = this.ctx;
-    await Promise.all(
-      Array.from(this.sampleUrls.entries()).map(async ([key, url]) => {
+    // Decode at most SFX_DECODE_CONCURRENCY samples at once so the first tap/shot on a
+    // low-end phone doesn't stall on ~50 simultaneous fetch+decode jobs.
+    const queue = Array.from(this.sampleUrls.entries());
+    const worker = async () => {
+      for (let next = queue.shift(); next; next = queue.shift()) {
+        const [key, url] = next;
         try {
           const res = await fetch(url);
-          if (!res.ok) return;
+          if (!res.ok) continue;
           const arr = await res.arrayBuffer();
           const buf = await ctx.decodeAudioData(arr);
           this.sampleBuffers.set(key, buf);
         } catch {
           // Graceful fallback to procedural SFX if fetch/decode fails
         }
-      })
-    );
+      }
+    };
+    await Promise.all(Array.from({ length: SFX_DECODE_CONCURRENCY }, worker));
   }
 
   getLoadedSampleCount(): number {

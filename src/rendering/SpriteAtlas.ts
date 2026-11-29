@@ -132,6 +132,64 @@ export type AdditiveVfxKey =
 export class SpriteAtlas {
   private images = new Map<string, HTMLImageElement>();
   private loaded = false;
+  // Deep-biome tiles, deep-biome flanks/props and unequipped skins are decoded on demand
+  // (eager-loading all 98 images cost ~19 MB of decoded bitmaps on every boot).
+  private lazyUrls = new Map<string, string>();
+  private lazyRequested = new Set<string>();
+
+  private static isLazyKey(key: string): boolean {
+    return (
+      /^b[2-6]_/.test(key) ||
+      /^flank_b[2-6]$/.test(key) ||
+      key === 'beam_steel' ||
+      key === 'beam_quantum' ||
+      key === 'sconce_crystal' ||
+      key === 'sconce_plasma' ||
+      (key.startsWith('skin:') && key !== 'skin:steel_sawblade')
+    );
+  }
+
+  private loadOne(key: string, url: string): Promise<void> {
+    return new Promise<void>((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        this.images.set(key, img);
+        resolve();
+      };
+      img.onerror = () => resolve();
+      img.src = url;
+    });
+  }
+
+  /** Returns a decoded image, kicking off a background load for lazy keys on first miss. */
+  private img(key: string): HTMLImageElement | undefined {
+    const hit = this.images.get(key);
+    if (hit) return hit;
+    const url = this.lazyUrls.get(key);
+    if (url && !this.lazyRequested.has(key)) {
+      this.lazyRequested.add(key);
+      void this.loadOne(key, url);
+    }
+    return undefined;
+  }
+
+  /** Warm the lazy cache for a biome (and the following one) plus the equipped skin. */
+  prefetchForBiome(biomeIndex: number, skinId?: string): void {
+    for (const idx of [biomeIndex, biomeIndex + 1]) {
+      const n = idx + 1;
+      if (n >= 2 && n <= 6) {
+        for (const suffix of ['stone', 'granite', 'ore_primary', 'ore_rare', 'special', 'boss_core']) {
+          this.img(`b${n}_${suffix}`);
+        }
+        this.img(`flank_b${n}`);
+      }
+      if (idx >= 2) {
+        this.img(idx >= 4 ? 'beam_quantum' : 'beam_steel');
+        this.img(idx >= 4 ? 'sconce_plasma' : 'sconce_crystal');
+      }
+    }
+    if (skinId) this.img(`skin:${skinId}`);
+  }
 
   getLogoEmblemUrl(): string {
     return logoEmblemUrl;
@@ -236,89 +294,84 @@ export class SpriteAtlas {
       ...Object.entries(SKIN_URL_MAP).map(([id, url]) => [`skin:${id}`, url] as [string, string]),
     ];
 
-    await Promise.all(
-      entries.map(
-        ([key, url]) =>
-          new Promise<void>((resolve) => {
-            const img = new Image();
-            img.onload = () => {
-              this.images.set(key, img);
-              resolve();
-            };
-            img.onerror = () => resolve();
-            img.src = url;
-          })
-      )
-    );
+    const critical: Array<[string, string]> = [];
+    for (const [key, url] of entries) {
+      if (SpriteAtlas.isLazyKey(key)) {
+        this.lazyUrls.set(key, url);
+      } else {
+        critical.push([key, url]);
+      }
+    }
+    await Promise.all(critical.map(([key, url]) => this.loadOne(key, url)));
     this.loaded = true;
   }
 
   getEnvTimberBeam(biome?: BiomeSpec): DrawableImage | null {
     const idx = biome?.index ?? 0;
     const key = idx >= 4 ? 'beam_quantum' : idx >= 2 ? 'beam_steel' : 'beam_oak';
-    return this.images.get(key) ?? null;
+    return this.img(key) ?? this.img('beam_oak') ?? null;
   }
 
   getEnvRockFlank(biome: BiomeSpec): DrawableImage | null {
     const bNum = Math.min(6, Math.max(1, biome.index + 1));
-    return this.images.get(`flank_b${bNum}`) ?? this.images.get('flank_b1') ?? null;
+    return this.img(`flank_b${bNum}`) ?? this.img('flank_b1') ?? null;
   }
 
   getPropTurret(heavy: boolean = false): DrawableImage | null {
-    if (heavy) return this.images.get('turret_heavy') ?? this.images.get('turret') ?? null;
-    return this.images.get('turret') ?? null;
+    if (heavy) return this.img('turret_heavy') ?? this.img('turret') ?? null;
+    return this.img('turret') ?? null;
   }
 
   getPropDrone(): DrawableImage | null {
-    return this.images.get('drone_companion') ?? null;
+    return this.img('drone_companion') ?? null;
   }
 
   getPropLantern(biome?: BiomeSpec): DrawableImage | null {
     const idx = biome?.index ?? 0;
     const key = idx >= 4 ? 'sconce_plasma' : idx >= 2 ? 'sconce_crystal' : 'sconce_oil';
-    return this.images.get(key) ?? this.images.get('sconce_oil') ?? null;
+    return this.img(key) ?? this.img('sconce_oil') ?? null;
   }
 
   getPropPortal(isEntry?: boolean): DrawableImage | null {
     if (isEntry === true) {
-      return this.images.get('portal_entry') ?? this.images.get('portal') ?? null;
+      return this.img('portal_entry') ?? this.img('portal') ?? null;
     }
     if (isEntry === false) {
-      return this.images.get('portal_exit') ?? this.images.get('portal') ?? null;
+      return this.img('portal_exit') ?? this.img('portal') ?? null;
     }
-    return this.images.get('portal') ?? null;
+    return this.img('portal') ?? null;
   }
 
   getPickupSprite(kind: 'split_gem' | 'magnet_coil' | 'overclock_battery'): DrawableImage | null {
-    return this.images.get(`pickup_${kind}`) ?? null;
+    return this.img(`pickup_${kind}`) ?? null;
   }
 
   getCoinSprite(frame: 0 | 1 | 2 | 3): DrawableImage | null {
-    return this.images.get(`coin_spin_${frame}`) ?? null;
+    return this.img(`coin_spin_${frame}`) ?? null;
   }
 
   getCrackSprite(stage: 1 | 2 | 3): DrawableImage | null {
-    return this.images.get(`crack_stage_${stage}`) ?? null;
+    return this.img(`crack_stage_${stage}`) ?? null;
   }
 
   getChunkSprite(kind: ChunkSpriteKey): DrawableImage | null {
-    return this.images.get(`chunk_${kind}`) ?? null;
+    return this.img(`chunk_${kind}`) ?? null;
   }
 
   getAdditiveVfxSprite(kind: AdditiveVfxKey): DrawableImage | null {
-    return this.images.get(`vfx_${kind}`) ?? null;
+    return this.img(`vfx_${kind}`) ?? null;
   }
 
   getVfxRing(kind: 'overdrive' | 'magnet'): DrawableImage | null {
-    return this.images.get(kind === 'overdrive' ? 'vfx_overdrive_ring' : 'vfx_magnet_ring') ?? null;
+    return this.img(kind === 'overdrive' ? 'vfx_overdrive_ring' : 'vfx_magnet_ring') ?? null;
   }
 
   getPropBumper(isAmber: boolean): DrawableImage | null {
-    return this.images.get(isAmber ? 'bumper_amber' : 'bumper_cyan') ?? null;
+    return this.img(isAmber ? 'bumper_amber' : 'bumper_cyan') ?? null;
   }
 
   getPropSawblade(skin: SkinSpec): DrawableImage | null {
-    return this.images.get(`skin:${skin.id}`) ?? this.images.get('skin:steel_sawblade') ?? null;
+    return this.img(`skin:${skin.id}`) ?? this.img('skin:steel_sawblade') ?? null;
   }
 
   getBlockSprite(kind: EntityKind, biome: BiomeSpec, col: number, row: number): DrawableImage | null {
@@ -329,48 +382,48 @@ export class SpriteAtlas {
     switch (kind) {
       case 'strata':
         if (isNativeDeep) {
-          return this.images.get(variant === 1 ? `${p}_special` : `${p}_stone`) ?? null;
+          return this.img(variant === 1 ? `${p}_special` : `${p}_stone`) ?? null;
         }
         return (
-          this.images.get(
+          this.img(
             variant === 0 ? 'stone_slate' : variant === 1 ? 'stone_sand' : 'stone_granite'
           ) ?? null
         );
       case 'granite':
-        return this.images.get(isNativeDeep ? `${p}_granite` : 'stone_granite') ?? null;
+        return this.img(isNativeDeep ? `${p}_granite` : 'stone_granite') ?? null;
       case 'boss_armor':
-        return this.images.get('boss_armor') ?? null;
+        return this.img('boss_armor') ?? null;
       case 'ore':
         if (isNativeDeep) {
-          return this.images.get(variant === 2 ? `${p}_ore_rare` : `${p}_ore_primary`) ?? null;
+          return this.img(variant === 2 ? `${p}_ore_rare` : `${p}_ore_primary`) ?? null;
         }
         return (
-          this.images.get(
+          this.img(
             variant === 0 ? 'ore_nuggets' : variant === 1 ? 'ore_gold' : 'ore_molten'
           ) ?? null
         );
       case 'boss_core':
-        return this.images.get(isNativeDeep ? `${p}_boss_core` : 'bedrock_core') ?? null;
+        return this.img(isNativeDeep ? `${p}_boss_core` : 'bedrock_core') ?? null;
       case 'tnt':
-        return this.images.get('tnt') ?? null;
+        return this.img('tnt') ?? null;
       case 'frost':
-        return this.images.get('frost') ?? null;
+        return this.img('frost') ?? null;
       case 'splitter':
-        return this.images.get('splitter') ?? null;
+        return this.img('splitter') ?? null;
       case 'laser':
-        return this.images.get('laser') ?? null;
+        return this.img('laser') ?? null;
       case 'vault':
-        return this.images.get('vault') ?? null;
+        return this.img('vault') ?? null;
       case 'pickup_split':
-        return this.images.get('pickup_split_gem') ?? null;
+        return this.img('pickup_split_gem') ?? null;
       case 'pickup_magnet':
-        return this.images.get('pickup_magnet_coil') ?? null;
+        return this.img('pickup_magnet_coil') ?? null;
       case 'pickup_overclock':
-        return this.images.get('pickup_overclock_battery') ?? null;
+        return this.img('pickup_overclock_battery') ?? null;
       case 'boss_shard':
-        return this.images.get('icon_shard_crystal') ?? null;
+        return this.img('icon_shard_crystal') ?? null;
       default:
-        return this.images.get(isNativeDeep ? `${p}_stone` : 'stone_slate') ?? null;
+        return this.img(isNativeDeep ? `${p}_stone` : 'stone_slate') ?? null;
     }
   }
 }
