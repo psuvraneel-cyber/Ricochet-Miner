@@ -3,7 +3,7 @@ import { PlatformSDKManager } from '../src/sdk/PlatformSDK';
 import { CrazyGamesAdapter } from '../src/sdk/adapters/CrazyGamesAdapter';
 
 type Callbacks = { adStarted?: () => void; adFinished?: () => void; adError?: (e: unknown) => void };
-type Outcome = 'finish' | 'error' | 'adblock' | 'reject';
+type Outcome = 'finish' | 'error' | 'adblock' | 'reject' | 'reject-then-start';
 
 /**
  * Behaves like the CrazyGames SDK v3 ad module: requestAd/hasAdblock are async class methods
@@ -12,12 +12,19 @@ type Outcome = 'finish' | 'error' | 'adblock' | 'reject';
 class FakeAdModule {
   requestInProgress = false;
   calls = 0;
+  /** What a bound hasAdblock() reports; tests set true, which differs from the adapter's fallback (false). */
+  adblockDetected = false;
+  lateStart: (() => void) | null = null;
   constructor(private outcome: Outcome) {}
 
   async requestAd(_type: 'midgame' | 'rewarded', cb?: Callbacks): Promise<void> {
     if (this.requestInProgress) return;
     this.calls++;
     if (this.outcome === 'reject') throw new Error('internal SDK failure');
+    if (this.outcome === 'reject-then-start') {
+      this.lateStart = () => cb?.adStarted?.();
+      throw new Error('internal SDK failure');
+    }
     this.requestInProgress = true;
     cb?.adStarted?.();
     await Promise.resolve();
@@ -27,7 +34,7 @@ class FakeAdModule {
   }
 
   async hasAdblock(): Promise<boolean> {
-    return this.requestInProgress && false;
+    return this.requestInProgress ? false : this.adblockDetected;
   }
 }
 
@@ -94,9 +101,24 @@ describe('CrazyGames ads (SDK v3 method binding)', () => {
     expect(ended).toBe(1);
   });
 
-  it('hasAdblock calls the SDK as a method', async () => {
-    const { adapter } = await cgAdapter('finish');
+  it('hasAdblock calls the SDK as a method (a detached call would fall back to false)', async () => {
+    const { adapter, ad } = await cgAdapter('finish');
+    ad.adblockDetected = true;
+    await expect(adapter.hasAdblock()).resolves.toBe(true);
+    ad.adblockDetected = false;
     await expect(adapter.hasAdblock()).resolves.toBe(false);
+  });
+
+  it('ignores an adStarted that arrives after the request already settled', async () => {
+    vi.useFakeTimers();
+    const { adapter, ad } = await cgAdapter('reject-then-start');
+    let started = 0;
+    adapter.setAdCallbacks({ onAdStarted: () => started++ });
+    const pending = adapter.showRewardedAd('rv_double_run');
+    await vi.advanceTimersByTimeAsync(10);
+    await expect(pending).resolves.toEqual({ rewarded: false, reason: 'error' });
+    ad.lateStart?.();
+    expect(started).toBe(0);
   });
 
   it('end to end: the ad shield is lifted and the reward granted through PlatformSDKManager', async () => {
