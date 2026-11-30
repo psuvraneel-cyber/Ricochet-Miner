@@ -34,6 +34,15 @@ const ALLOWED_SDK_PREFIXES = {
   standalone: [],
 };
 
+// XML namespace identifiers (document.createElementNS) are never fetched, so they aren't external requests.
+const XML_NAMESPACE_URIS = new Set([
+  'http://www.w3.org/2000/svg',
+  'http://www.w3.org/1999/xhtml',
+  'http://www.w3.org/1999/xlink',
+  'http://www.w3.org/XML/1998/namespace',
+  'http://www.w3.org/2000/xmlns/',
+]);
+
 function auditDist(platform, distDir) {
   const files = walkFiles(distDir);
   let totalBytes = 0;
@@ -63,7 +72,7 @@ function auditDist(platform, distDir) {
       }
       const urls = content.match(/https?:\/\/[^\s"'<>`]+/g) ?? [];
       for (const url of urls) {
-        const allowed = allowedPrefixes.some((p) => url.startsWith(p));
+        const allowed = XML_NAMESPACE_URIS.has(url) || allowedPrefixes.some((p) => url.startsWith(p));
         if (!allowed) {
           throw new Error(`[${platform}] Forbidden external URL "${url}" in ${rel}`);
         }
