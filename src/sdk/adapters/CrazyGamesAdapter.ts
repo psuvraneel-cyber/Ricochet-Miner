@@ -229,7 +229,8 @@ export class CrazyGamesAdapter implements IPortalAdapter {
         // the ad shield until the timeout.
         const ret = ad.requestAd(type, {
           adStarted: () => {
-            this.adCallbacks.onAdStarted?.();
+            // A late start after we already released the game would pause audio with no resume
+            if (!settled) this.adCallbacks.onAdStarted?.();
           },
           adFinished: () => settle({ rewarded: true, reason: 'finished' }),
           adError: (err) => {
