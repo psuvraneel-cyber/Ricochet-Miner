@@ -37,7 +37,7 @@ interface CrazyGamesSDKGlobal {
           adFinished?: () => void;
           adError?: (error: unknown) => void;
         }
-      ) => void;
+      ) => void | Promise<void>;
     };
     banner?: {
       requestResponsiveBanner?: (containerId: string) => void;
@@ -145,12 +145,13 @@ export class CrazyGamesAdapter implements IPortalAdapter {
   async hasAdblock(): Promise<boolean> {
     if (this.isDisabled()) return true;
     try {
-      const fn = this.sdk?.ad?.hasAdblock;
-      if (!fn) return false;
+      // Call as a method: the SDK's ad module reads `this` (an unbound call rejects)
+      const ad = this.sdk?.ad;
+      if (!ad?.hasAdblock) return false;
       const timerPromise = new Promise<boolean>((resolve) => {
         setTimeout(() => resolve(false), 1500);
       });
-      return await Promise.race([fn(), timerPromise]);
+      return await Promise.race([ad.hasAdblock(), timerPromise]);
     } catch {
       return false;
     }
@@ -206,51 +207,42 @@ export class CrazyGamesAdapter implements IPortalAdapter {
       return Promise.resolve({ rewarded: false, reason: 'error' });
     }
     return new Promise((resolve) => {
-      const requestAdFn = this.sdk?.ad?.requestAd;
-      if (!requestAdFn) {
+      const ad = this.sdk?.ad;
+      if (!ad?.requestAd) {
         resolve({ rewarded: false, reason: 'error' });
         return;
       }
       let settled = false;
-      const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          this.adCallbacks.onAdEnded?.();
-          resolve({ rewarded: false, reason: 'error' });
-        }
-      }, 60000);
+      const settle = (result: AdResult): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.adCallbacks.onAdEnded?.();
+        resolve(result);
+      };
+      // Last-resort guard so the ad shield can never stay up forever
+      const timer = setTimeout(() => settle({ rewarded: false, reason: 'error' }), 60000);
 
       try {
-        requestAdFn(type, {
+        // Must be called as a method: SDK v3's requestAd is an async class method that reads
+        // `this`. A detached call rejects before any callback fires, freezing the game behind
+        // the ad shield until the timeout.
+        const ret = ad.requestAd(type, {
           adStarted: () => {
             this.adCallbacks.onAdStarted?.();
           },
-          adFinished: () => {
-            if (!settled) {
-              settled = true;
-              clearTimeout(timer);
-              this.adCallbacks.onAdEnded?.();
-              resolve({ rewarded: true, reason: 'finished' });
-            }
-          },
+          adFinished: () => settle({ rewarded: true, reason: 'finished' }),
           adError: (err) => {
-            if (!settled) {
-              settled = true;
-              clearTimeout(timer);
-              this.adCallbacks.onAdEnded?.();
-              const msg = String((err as { code?: string; message?: string })?.code ?? err ?? '').toLowerCase();
-              const isAdblock = msg.includes('adblock');
-              resolve({ rewarded: false, reason: isAdblock ? 'adblock' : 'error' });
-            }
+            const msg = String((err as { code?: string; message?: string })?.code ?? err ?? '').toLowerCase();
+            settle({ rewarded: false, reason: msg.includes('adblock') ? 'adblock' : 'error' });
           },
         });
-      } catch {
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          this.adCallbacks.onAdEnded?.();
-          resolve({ rewarded: false, reason: 'error' });
+        // SDK v3 returns a promise; a rejection without adError must still release the game
+        if (ret && typeof (ret as Promise<void>).then === 'function') {
+          (ret as Promise<void>).then(undefined, () => settle({ rewarded: false, reason: 'error' }));
         }
+      } catch {
+        settle({ rewarded: false, reason: 'error' });
       }
     });
   }
