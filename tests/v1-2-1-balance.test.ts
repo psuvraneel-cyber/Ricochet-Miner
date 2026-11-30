@@ -3,12 +3,14 @@ import {
   BLOCK_HP_MULT,
   BLOCK_HP_RAMP_END_M,
   BLOCK_HP_RAMP_START_M,
+  ENTITY_STATS,
   MAX_VAULT_DRAFTS_PER_RUN,
   PHYSICS_CONFIG,
   blockHpDepthMult,
   calcBlockHP,
 } from '../src/config/gameConfig';
 import { PhysicsEngine } from '../src/physics/PhysicsEngine';
+import { VaultDraftGate } from '../src/systems/VaultDraftGate';
 import type { BlockEntity } from '../src/world/Entities';
 
 /** HP formula without the v1.2.1 depth multiplier (reference for the surface / boss checks). */
@@ -71,7 +73,33 @@ describe('v1.2.1 — difficulty', () => {
 });
 
 describe('v1.2.1 — relic drafts', () => {
-  it('allows only one vault Relic Draft per run', () => {
+  it('opens one vault Relic Draft per shaft, across every launch on that shaft', () => {
     expect(MAX_VAULT_DRAFTS_PER_RUN).toBe(1);
+    const gate = new VaultDraftGate(MAX_VAULT_DRAFTS_PER_RUN);
+    let opened = 0;
+    const open = () => { opened++; return true; };
+    expect(gate.onVaultBroken(open)).toBe(true); // first vault: draft
+    expect(gate.onVaultBroken(open)).toBe(false); // second vault, same launch
+    expect(gate.onVaultBroken(open)).toBe(false); // vault on a rewarded extra launch (same shaft)
+    expect(opened).toBe(1);
+    gate.reset(); // new shaft
+    expect(gate.onVaultBroken(open)).toBe(true);
+    expect(opened).toBe(2);
+  });
+
+  it('does not use up the draft when it could not open (e.g. a boss draft was already showing)', () => {
+    const gate = new VaultDraftGate(1);
+    expect(gate.onVaultBroken(() => false)).toBe(false);
+    expect(gate.openedCount).toBe(0);
+    expect(gate.onVaultBroken(() => true)).toBe(true);
+    expect(gate.openedCount).toBe(1);
+  });
+});
+
+describe('v1.2.1 — Treasure Goblin', () => {
+  it('keeps goblin HP off the depth ramp so Mag-Pulse / TNT catches behave as before', () => {
+    for (const d of [0, 40, BLOCK_HP_RAMP_END_M, 150]) {
+      expect(calcBlockHP(d, 'goblin')).toBe(rawHp(d, ENTITY_STATS.goblin.hpMult));
+    }
   });
 });

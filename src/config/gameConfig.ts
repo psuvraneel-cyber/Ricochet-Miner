@@ -799,7 +799,9 @@ export function calcBlockHP(
   ascensionTier: number = 0
 ): number {
   const d = Math.max(0, depthMeters);
-  const mult = ENTITY_STATS[kind].hpMult * (kind === 'boss_core' || kind === 'boss_shard' ? 1 : blockHpDepthMult(d));
+  // Boss cores/shards keep their own tuning; the Treasure Goblin stays fragile (Mag-Pulse/TNT can catch it)
+  const ownTuning = kind === 'boss_core' || kind === 'boss_shard' || kind === 'goblin';
+  const mult = ENTITY_STATS[kind].hpMult * (ownTuning ? 1 : blockHpDepthMult(d));
   if (!Number.isFinite(mult)) return Number.POSITIVE_INFINITY;
   const ascHp = getAscensionHpMultiplier(ascensionTier);
   const deepRamp = d > 150 ? Math.pow(1 + (d - 150) / 146, 1.36) : 1;
