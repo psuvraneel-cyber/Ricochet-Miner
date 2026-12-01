@@ -48,6 +48,41 @@ const MAX_ACTIVE_SFX_VOICES = 24;
 const SFX_DECODE_CONCURRENCY = 4;
 const DEFAULT_THROTTLE_MS = 50;
 
+/**
+ * Per-variant loudness correction (dB), measured with ffmpeg astats (50 ms RMS peak) so every
+ * variant of a family plays at the same level and families sit where they should:
+ * stone hits -13, ore -12 (valuable blocks should sound bright), granite/frost/wood -14,
+ * breaks -11.3, coins -17.2, TNT -8.3. Before this, granite hits were ~6-9 dB and ore ~7-12 dB
+ * quieter than stone, and two variants of the same hit differed by up to 5 dB. Gains never push
+ * a sample's peak above 0 dBFS (the master limiter catches summed peaks).
+ */
+export const SAMPLE_GAIN_DB: Readonly<Record<string, number>> = {
+  sfx_hit_stone_1: -0.5,
+  sfx_hit_stone_2: 0.1,
+  sfx_hit_stone_3: 0.9,
+  sfx_hit_ore_1: 7.4,
+  sfx_hit_ore_2: 11.6,
+  sfx_hit_granite_1: 4.2,
+  sfx_hit_granite_2: 7.9,
+  sfx_hit_granite_3: 5.3,
+  sfx_hit_frost_1: 2.3,
+  sfx_hit_frost_2: 4.9,
+  sfx_hit_frost_3: 2.5,
+  sfx_hit_wood_1: 1.8,
+  sfx_hit_wood_2: 2.6,
+  sfx_break_crystal_1: 1.0,
+  sfx_break_crystal_2: -1.4,
+  sfx_break_rock_1: -0.2,
+  sfx_break_rock_2: 0.2,
+  sfx_coin_2: 1.6,
+  sfx_tnt_explosion_1: 0.6,
+  sfx_tnt_explosion_2: -1.3,
+};
+
+export function sampleGainMultiplier(key: string): number {
+  return Math.pow(10, (SAMPLE_GAIN_DB[key] ?? 0) / 20);
+}
+
 interface ActiveVoiceEntry {
   stopNode: AudioScheduledSourceNode;
   gainNode: GainNode;
@@ -398,13 +433,16 @@ export class AudioEngine {
     return this.sampleBuffers.size;
   }
 
-  private pickRoundRobinBuffer(key: string): AudioBuffer | null {
-    const direct = this.sampleBuffers.get(key);
+  private pickRoundRobinBuffer(key: string): { buf: AudioBuffer; key: string } | null {
+    const one = (k: string) => {
+      const buf = this.sampleBuffers.get(k);
+      return buf ? { buf, key: k } : null;
+    };
     const pool = this.samplePools.get(key);
-    if (!pool || pool.length === 0) return direct ?? null;
+    if (!pool || pool.length === 0) return one(key);
     const loadedKeys = pool.filter((k) => this.sampleBuffers.has(k));
-    if (loadedKeys.length === 0) return direct ?? null;
-    if (loadedKeys.length === 1) return this.sampleBuffers.get(loadedKeys[0]) ?? null;
+    if (loadedKeys.length === 0) return one(key);
+    if (loadedKeys.length === 1) return one(loadedKeys[0]);
 
     const prevIdx = this.lastPoolIndex.get(key) ?? -1;
     let nextIdx = Math.floor(Math.random() * loadedKeys.length);
@@ -412,7 +450,7 @@ export class AudioEngine {
       nextIdx = (nextIdx + 1) % loadedKeys.length;
     }
     this.lastPoolIndex.set(key, nextIdx);
-    return this.sampleBuffers.get(loadedKeys[nextIdx]) ?? null;
+    return one(loadedKeys[nextIdx]);
   }
 
   private playSample(
@@ -428,8 +466,9 @@ export class AudioEngine {
     } = {}
   ): boolean {
     if (!this.ctx || !this.sfxGain) return false;
-    const buf = this.pickRoundRobinBuffer(key);
-    if (!buf) return false;
+    const picked = this.pickRoundRobinBuffer(key);
+    if (!picked) return false;
+    const buf = picked.buf;
 
     const priority = opts.priority ?? 1;
     if (!this.canAllocateVoice(priority)) return false;
@@ -447,7 +486,7 @@ export class AudioEngine {
     }
 
     const g = ctx.createGain();
-    g.gain.setValueAtTime(opts.volume ?? 0.85, startAt);
+    g.gain.setValueAtTime((opts.volume ?? 0.85) * sampleGainMultiplier(picked.key), startAt);
     src.connect(g).connect(dest);
     this.registerVoice(ctx, src, g, [], priority);
     src.start(startAt);
@@ -1380,6 +1419,44 @@ export class AudioEngine {
       const rate = Math.min(2.1, pentatonicRate(4 + i * 2, 0));
       this.playSample('sfx_coin', { volume: 0.45, rate, pitchSpread: 0.01, worldX, priority: 2, delaySec: 0.06 * i });
     }
+  }
+
+  /**
+   * Aim bonus: a bright rising arpeggio (3 notes for a Bullseye, 5 and an octave higher finish for
+   * a Bank Shot) over a crit "ting", so a good shot is heard before the coins land.
+   */
+  playBullseye(bank: boolean, worldX?: number): void {
+    const s = this.ensureSfxContext();
+    if (!s) return;
+    this.duck(260, 0.7);
+    this.playSample('sfx_crit', { volume: 0.5, rate: bank ? 1.25 : 1.12, pitchSpread: 0.01, worldX, priority: 3 });
+    const notes = bank ? [2, 4, 6, 8, 11] : [2, 4, 7];
+    notes.forEach((step, i) => {
+      const rate = Math.min(2.2, pentatonicRate(step, 0));
+      const played = this.playSample('sfx_coin', {
+        volume: 0.5,
+        rate,
+        pitchSpread: 0.005,
+        worldX,
+        priority: 3,
+        delaySec: 0.07 * (i + 1),
+      });
+      if (!played) {
+        const { ctx, out } = s;
+        const t = ctx.currentTime + 0.07 * (i + 1);
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(880 * rate, t);
+        gain.gain.setValueAtTime(0.0001, ctx.currentTime);
+        gain.gain.setValueAtTime(0.1, t);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
+        osc.connect(gain).connect(this.createPannedDest(ctx, out, worldX));
+        this.registerVoice(ctx, osc, gain, [], 3);
+        osc.start(t);
+        osc.stop(t + 0.19);
+      }
+    });
   }
 
   /** Frenzy music lift (see MusicEngine.setHype). */
