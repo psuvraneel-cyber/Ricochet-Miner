@@ -39,6 +39,9 @@ export interface RenderSceneState {
   targetedBlockId?: number | null;
   secondTargetedBlockId?: number | null;
   trajectoryBounceIdx?: number;
+  /** Bullseye Crystal (aim bonus target) and whether it can still pay out this launch. */
+  bullseyeId?: number | null;
+  bullseyeActive?: boolean;
   aimFeedback?: AimFeedback | null;
   orbs: readonly Orb[];
   entities: readonly BlockEntity[];
@@ -149,6 +152,14 @@ export class Renderer {
         scene.activeWeakPointCoreIndex ?? null,
         Boolean(scene.bossPhase2)
       );
+    }
+
+    if (scene.bullseyeId != null) {
+      const locked =
+        scene.aimAngleRad !== null &&
+        (scene.targetedBlockId === scene.bullseyeId ||
+          (scene.targetedBlockId == null && scene.secondTargetedBlockId === scene.bullseyeId));
+      this.renderBullseye(ctx, scene.entities, scene.bullseyeId, Boolean(scene.bullseyeActive), locked, scene.timeS);
     }
 
     // Pulsing aim target highlight on 1st & 2nd predicted block/TNT hits
@@ -713,6 +724,70 @@ export class Renderer {
       ctx.fillText(`x${loadedOrbCount}`, badgeX, badgeY + 1);
       ctx.restore();
     }
+  }
+
+  /**
+   * Bullseye Crystal: a pulsing cyan diamond ring with a floating gem marker. Turns gold and
+   * brighter when the current aim line would make it the blade's first contact ("locked").
+   * Cheap (strokes only, no gradients or blur) since it draws every frame.
+   */
+  private renderBullseye(
+    ctx: CanvasRenderingContext2D,
+    entities: readonly BlockEntity[],
+    id: number,
+    active: boolean,
+    locked: boolean,
+    timeS: number
+  ): void {
+    let b: BlockEntity | null = null;
+    for (let i = 0; i < entities.length; i++) {
+      if (entities[i].id === id) {
+        b = entities[i];
+        break;
+      }
+    }
+    if (!b || !b.alive) return;
+    const cx = b.x + b.width * 0.5;
+    const cy = b.y + b.height * 0.5;
+    const pulse = 0.5 + 0.5 * Math.sin(timeS * (locked ? 14 : 6));
+    const alpha = active ? 1 : 0.35;
+    const rgb = locked ? '253, 224, 71' : '103, 232, 249';
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    // Tint the block itself so it reads as special even at a glance
+    ctx.fillStyle = `rgba(${rgb}, ${(0.18 + 0.14 * pulse).toFixed(2)})`;
+    ctx.fillRect(b.x, b.y, b.width, b.height);
+    // Rotating diamond ring
+    const r = Math.max(b.width, b.height) * (0.78 + 0.08 * pulse);
+    ctx.translate(cx, cy);
+    ctx.rotate(timeS * (locked ? 2.4 : 0.9));
+    ctx.strokeStyle = `rgba(${rgb}, ${(0.6 + 0.4 * pulse).toFixed(2)})`;
+    ctx.lineWidth = locked ? 4 : 3;
+    ctx.beginPath();
+    ctx.moveTo(0, -r);
+    ctx.lineTo(r, 0);
+    ctx.lineTo(0, r);
+    ctx.lineTo(-r, 0);
+    ctx.closePath();
+    ctx.stroke();
+    ctx.restore();
+    // Floating gem marker above the block
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    const gy = b.y - 16 - 5 * Math.sin(timeS * 3);
+    const gs = 9 + (locked ? 2 * pulse : 0);
+    ctx.fillStyle = `rgb(${rgb})`;
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.85)';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(cx, gy - gs);
+    ctx.lineTo(cx + gs * 0.8, gy);
+    ctx.lineTo(cx, gy + gs);
+    ctx.lineTo(cx - gs * 0.8, gy);
+    ctx.closePath();
+    ctx.stroke();
+    ctx.fill();
+    ctx.restore();
   }
 
   private renderTargetHighlights(

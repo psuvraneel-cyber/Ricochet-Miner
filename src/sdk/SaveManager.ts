@@ -50,6 +50,9 @@ export interface SaveData {
     vaultsBroken: number;
     maxBounceCombo: number;
     runsCompleted: number;
+    /** Aim bonuses: blade's first contact was the Bullseye Crystal (direct / after a wall). */
+    bullseyes: number;
+    bankShots: number;
   };
   loginStreak: {
     day: number;
@@ -124,6 +127,8 @@ export function createDefaultSave(nowMs: number = Date.now()): SaveData {
       vaultsBroken: 0,
       maxBounceCombo: 0,
       runsCompleted: 0,
+      bullseyes: 0,
+      bankShots: 0,
     },
     loginStreak: {
       day: 1,

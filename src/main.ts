@@ -44,6 +44,13 @@ import type { ChunkSpriteKey } from './rendering/SpriteAtlas';
 import { ArtifactSystem } from './systems/ArtifactSystem';
 import { HitChain } from './systems/HitChain';
 import { VaultDraftGate } from './systems/VaultDraftGate';
+import {
+  AIM_BONUS_CONFIG,
+  AimShotTracker,
+  aimBonusCoins,
+  pickBullseyeTarget,
+  type AimBonusKind,
+} from './systems/AimBonus';
 import { bossGateDestroyedFraction, computeNextGoal } from './systems/NextGoal';
 import { pickCoreUpgrades, pickQuickUpgrades } from './systems/QuickUpgrades';
 import { QuickUpgradeBar } from './ui/QuickUpgradeBar';
@@ -166,6 +173,12 @@ class RicochetMinerApp {
   private viewport: ViewportManager;
   private resolution: AdaptiveResolution;
   private newPlayerFocus: boolean | null = null;
+  /** Bullseye Crystal for the current shaft (aim bonus), and the aimed blade's first-contact tracker. */
+  private bullseyeId: number | null = null;
+  private readonly aimShot = new AimShotTracker();
+  private bullseyeHintShown = false;
+  /** Aim-bonus coins this run (kept out of the run-earnings history the bonus is sized from). */
+  private runAimBonusCoins = 0;
   private renderer: Renderer;
   private physics = new PhysicsEngine();
   private particles = new ParticlePool();
@@ -758,10 +771,13 @@ class RicochetMinerApp {
   private setupPhysicsEvents(): void {
     this.physics.setEvents({
       onWallHit: (orb, x, y) => {
+        this.aimShot.onWall(orb.id);
         this.audio.playWallHit(Math.hypot(orb.vx, orb.vy), x);
         this.particles.emitSparks(x, y, 5, '#38bdf8');
       },
       onBlockHit: (orb, block, _dmg, cleaved, meta) => {
+        const aimBonus = this.aimShot.onContact(orb.id, block, this.bullseyeId);
+        if (aimBonus) this.awardAimBonus(aimBonus, block);
         if (block.kind !== 'boss_armor') {
           this.lastProgressRunS = this.runElapsedS;
           this.registerFrenzyHit();
@@ -894,7 +910,8 @@ class RicochetMinerApp {
         this.particles.emitRockShards(x, y, 10, '#fb923c', 'tnt_plank');
         this.particles.emitSmokePuff(x, y, 6, '#334155');
       },
-      onPickupCollected: (_orb, pickup) => {
+      onPickupCollected: (orb, pickup) => {
+        this.aimShot.onContact(orb.id, null, null);
         const cx = pickup.x + pickup.width * 0.5;
         const cy = pickup.y + pickup.height * 0.5;
         this.particles.emitAdditiveSprite(cx, cy, 'spark_star', '#38bdf8', 56, 0.28);
@@ -947,6 +964,7 @@ class RicochetMinerApp {
         this.audio.playOrbExpired();
       },
       onBumperHit: (orb, bumper, coins) => {
+        this.aimShot.onContact(orb.id, null, null);
         const cx = bumper.x + bumper.width * 0.5;
         const cy = bumper.y + bumper.height * 0.5;
         this.audio.playBumper(orb.comboCount, cx);
@@ -964,7 +982,8 @@ class RicochetMinerApp {
         this.juice.addLaserBeam(rowY, '#fef08a');
         this.juice.triggerShake(4.5);
       },
-      onPortalWarp: (_orb, from, to) => {
+      onPortalWarp: (orb, from, to) => {
+        this.aimShot.onContact(orb.id, null, null);
         this.audio.playPortalWarp(to.x + 28);
         this.particles.emitBurst(from.x + 28, from.y + 28, 10, '#a3e635', 60, 180, 4, 0.35);
         this.particles.emitBurst(to.x + 28, to.y + 28, 10, '#f43f5e', 60, 180, 4, 0.35);
@@ -1644,6 +1663,52 @@ class RicochetMinerApp {
     });
     this.generator.ensureChunksUpToRow(24, this.entities);
     this.renderer.prefetchForBiome(this.progression.getSelectedBiome(this.save).index, this.save.equippedSkin);
+    this.placeBullseye();
+  }
+
+  /** Mark one block the first shot can reach as this shaft's Bullseye Crystal (from run 2). */
+  private placeBullseye(): void {
+    this.bullseyeId = null;
+    this.aimShot.cancel();
+    if (this.save.runsCompleted < AIM_BONUS_CONFIG.MIN_RUNS_COMPLETED) return;
+    const orbR = this.economy.getEffectiveOrbRadius(this.save);
+    this.bullseyeId = pickBullseyeTarget(this.entities, (a) => {
+      const m = getMuzzlePosition(PHYSICS_CONFIG.SHAFT_WIDTH * 0.5, PHYSICS_CONFIG.LAUNCHER_Y, a);
+      const p = this.physics.computeTrajectoryPreview(m.x, m.y, a, orbR, this.entities);
+      return { impactBlockId: p.impactBlockId, secondImpactBlockId: p.secondImpactBlockId };
+    });
+    const earned = this.save.stats.bullseyes + this.save.stats.bankShots;
+    if (this.bullseyeId !== null && earned === 0 && !this.bullseyeHintShown) {
+      this.bullseyeHintShown = true;
+      this.hud.showToast(i18n.t('bullseye_hint'), 4500);
+    }
+  }
+
+  private awardAimBonus(kind: AimBonusKind, block: BlockEntity): void {
+    const bank = kind === 'bank';
+    const cx = block.x + block.width * 0.5;
+    const cy = block.y + block.height * 0.5;
+    const coins = Math.round(aimBonusCoins(this.save.recentRunEarnings, kind) * this.getPayoutMultiplier());
+    this.runCoins += coins;
+    this.runAimBonusCoins += coins;
+    this.save.coins += coins;
+    this.save.totalCoinsEarned += coins;
+    if (bank) this.save.stats.bankShots += 1;
+    else this.save.stats.bullseyes += 1;
+    this.bullseyeId = null;
+    this.audio.playBullseye(bank, cx);
+    this.juice.triggerHitStop(bank ? 0.08 : 0.05);
+    this.juice.triggerShake(bank ? 8 : 5);
+    this.juice.triggerZoomPunch(bank ? 0.05 : 0.03);
+    const color = bank ? '#fde047' : '#67e8f9';
+    this.floatingText.spawn(cx, cy - 30, `${i18n.t(bank ? 'bank_shot' : 'bullseye')} +${formatCompact(coins)}`, color, 1.6);
+    this.spawnCoinShower(cx, cy, bank ? 22 : 12);
+    this.particles.emitBurst(cx, cy, bank ? 28 : 16, color, 80, 320, 5, 0.6);
+    if (bank) PlatformSDK.happytime();
+    // Teach the bank shot right after the first bullseye
+    else if (this.save.stats.bullseyes === 1 && this.save.stats.bankShots === 0) {
+      this.hud.showToast(i18n.t('bank_hint'), 3200);
+    }
   }
 
   private launchVolley(angleRad: number): void {
@@ -1712,7 +1777,11 @@ class RicochetMinerApp {
     this.pendingVolleyOrbs = totalOrbs - 1;
     this.volleyTimerS = 0;
     this.volleySpawnIndex = 0;
+    this.runAimBonusCoins = 0;
     this.spawnLauncherOrb(angleRad, false);
+    const aimed = this.orbs[this.orbs.length - 1];
+    if (aimed && this.bullseyeId !== null) this.aimShot.start(aimed.id);
+    else this.aimShot.cancel();
   }
 
   private spawnLauncherOrb(baseAngleRad: number, isVolleyFollowup: boolean = true): void {
@@ -2055,7 +2124,7 @@ class RicochetMinerApp {
     this.save.stats.runsCompleted += 1;
     this.retention.recordQuestProgress(this.save, 'runsCompleted', 1);
 
-    this.save.recentRunEarnings.push(this.runCoins);
+    this.save.recentRunEarnings.push(Math.max(0, this.runCoins - this.runAimBonusCoins));
     if (this.save.recentRunEarnings.length > 3) {
       this.save.recentRunEarnings.shift();
     }
@@ -2668,6 +2737,8 @@ class RicochetMinerApp {
       trajectoryImpact: this.trajectoryImpact,
       trajectorySecondImpact: this.trajectorySecondImpact,
       targetedBlockId: this.targetedBlockId,
+      bullseyeId: this.bullseyeId,
+      bullseyeActive: this.stateMachine.state === 'AIMING' || this.aimShot.isPending(),
       secondTargetedBlockId: this.secondTargetedBlockId,
       trajectoryBounceIdx: this.trajectoryBounceIdx,
       aimFeedback: this.aimFeedback,
