@@ -4,6 +4,8 @@ export interface GameLoopCallbacks {
   onFixedUpdate: (fixedDt: number) => void;
   onRender: (alpha: number, rawDt: number) => void;
   onVisibilityBlur?: () => void;
+  /** Real (unclamped) interval since the previous frame, excluding stalls. */
+  onFrameTime?: (frameMs: number) => void;
 }
 
 const STALL_DISCARD_THRESHOLD_S = 0.25;
@@ -63,6 +65,8 @@ export class GameLoop {
       // Discard any prior backlog after a stall (> 0.25s) and clamp frame delta to 0.05s (50ms)
       if (unclampedDt > STALL_DISCARD_THRESHOLD_S) {
         this.accumulator = 0;
+      } else {
+        this.callbacks.onFrameTime?.(unclampedDt * 1000);
       }
 
       const rawDt = Math.min(PHYSICS_CONFIG.MAX_FRAME_DT, unclampedDt);

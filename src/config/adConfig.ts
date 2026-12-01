@@ -7,7 +7,11 @@ export type RewardedPlacementId =
   | 'rv_skin_progress';
 
 export const AD_CONFIG = {
-  MIDGAME_GRACE_PERIOD_S: 300,
+  /**
+   * First interstitial no earlier than 8 min into the session. CrazyGames' next desktop playtime
+   * score starts at 5m30s; an ad at 5:00 interrupted players right before that threshold.
+   */
+  MIDGAME_GRACE_PERIOD_S: 480,
   MIDGAME_COOLDOWN_S: 240,
   /** Never interrupt right after a short run (keeps interstitials off the early loop). */
   MIDGAME_MIN_RUN_S: 20,

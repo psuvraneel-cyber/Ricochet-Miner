@@ -18,6 +18,8 @@ export class ViewportManager {
   private canvas: HTMLCanvasElement;
   private layout: ViewportLayout;
   private onResizeCb: ((layout: ViewportLayout) => void) | null = null;
+  /** Density cap set by AdaptiveResolution (never above MAX_CANVAS_DPR). */
+  private dprCap: number = MAX_CANVAS_DPR;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -34,6 +36,14 @@ export class ViewportManager {
     return this.layout;
   }
 
+  /** Lower (or restore) the backing-store density cap and resize the canvas if it changes. */
+  setDprCap(cap: number): void {
+    const next = Math.min(MAX_CANVAS_DPR, Math.max(1, cap));
+    if (next === this.dprCap) return;
+    this.dprCap = next;
+    this.handleResize();
+  }
+
   private handleResize = (): void => {
     this.layout = this.computeLayout();
     this.applyCanvasSize();
@@ -45,7 +55,7 @@ export class ViewportManager {
     const cssHeight = Math.max(400, window.innerHeight);
     // Cap at 2x: a 3x full-screen backbuffer on a 390x844 phone is 11.3 MB and ~3x the raster
     // cost (measured 14-18 fps vs 48-54 fps at 1.5x under identical load), with no visible gain.
-    const dpr = Math.min(MAX_CANVAS_DPR, Math.max(1, window.devicePixelRatio || 1));
+    const dpr = Math.min(MAX_CANVAS_DPR, this.dprCap, Math.max(1, window.devicePixelRatio || 1));
     const isPortrait = cssHeight > cssWidth * 1.05;
 
     // Reserve room for left/right timber beams (24px world each) so lanterns & beams never clip

@@ -33,6 +33,8 @@ export interface RunSummaryOptions {
     getChips: () => QuickUpgradeChip[];
     onBuy: (id: UpgradeId) => boolean;
     getAffordableCount: () => number;
+    /** Point a brand-new player at one upgrade (pulsing chip + hint) until they buy something. */
+    guide?: { id: UpgradeId; hint: string };
   };
 }
 
@@ -210,9 +212,27 @@ export class RunSummaryModal {
     const relaunch = this.backdrop.querySelector('[data-act="relaunch"]');
     const buttonsRow = relaunch?.parentElement;
     if (!quick || !buttonsRow?.parentElement) return;
+    let guiding = Boolean(quick.guide);
+    let hintEl: HTMLElement | null = null;
+    const applyGuide = (): void => {
+      if (!guiding || !quick.guide) return;
+      const chip = bar.el.querySelector<HTMLElement>(`[data-quick-upg="${quick.guide.id}"]`);
+      if (!chip || chip.classList.contains('unaffordable')) {
+        guiding = false;
+        hintEl?.remove();
+        return;
+      }
+      chip.classList.add('rm-quick-guide');
+    };
     const bar = new QuickUpgradeBar((id) => {
       if (!quick.onBuy(id)) return;
+      if (guiding) {
+        guiding = false;
+        hintEl?.remove();
+        hintEl = null;
+      }
       bar.render(quick.getChips());
+      applyGuide();
       bar.flash(id);
       const badge = this.backdrop.querySelector('[data-act="shop"] .rm-badge-count') as HTMLElement | null;
       const n = quick.getAffordableCount();
@@ -223,7 +243,17 @@ export class RunSummaryModal {
     });
     bar.render(quick.getChips());
     buttonsRow.parentElement.insertBefore(bar.el, buttonsRow);
-    this.refreshQuickFn = () => bar.render(quick.getChips());
+    if (quick.guide) {
+      hintEl = document.createElement('div');
+      hintEl.className = 'rm-quick-hint';
+      hintEl.textContent = `↓ ${quick.guide.hint} ↓`;
+      buttonsRow.parentElement.insertBefore(hintEl, bar.el);
+    }
+    applyGuide();
+    this.refreshQuickFn = () => {
+      bar.render(quick.getChips());
+      applyGuide();
+    };
   }
 
   /** Re-render the quick chips after a purchase made elsewhere (e.g. 1-6 hotkeys). */

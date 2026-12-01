@@ -3,12 +3,15 @@ import { AD_CONFIG } from './config/adConfig';
 import {
   ASCENSION_CONFIG,
   BIOMES,
+  FTUE_FOCUS_RUNS,
   GOBLIN_CONFIG,
   MAX_VAULT_DRAFTS_PER_RUN,
   PHYSICS_CONFIG,
   RETENTION_CONFIG,
+  RETENTION_STRIP_MIN_RUNS,
   SKILL_CONFIG,
   UPGRADES,
+  firstUpgradeGuide,
   getMuzzlePosition,
   type ArtifactId,
   type UpgradeId,
@@ -63,6 +66,7 @@ import { TitleOverlay } from './ui/TitleOverlay';
 import { injectGameStyles } from './ui/styles';
 import { UI_ICONS } from './ui/uiAssets';
 import { formatCompact } from './utils/format';
+import { AdaptiveResolution } from './core/AdaptiveResolution';
 import { BiomeTheme } from './world/BiomeTheme';
 import type { BlockEntity, CoinDrop, CompanionDroneState, Orb } from './world/Entities';
 import { ShaftGenerator } from './world/ShaftGenerator';
@@ -160,6 +164,8 @@ class RicochetMinerApp {
 
   private stateMachine = new StateMachine();
   private viewport: ViewportManager;
+  private resolution: AdaptiveResolution;
+  private newPlayerFocus: boolean | null = null;
   private renderer: Renderer;
   private physics = new PhysicsEngine();
   private particles = new ParticlePool();
@@ -279,6 +285,12 @@ class RicochetMinerApp {
       });
     }
     this.viewport = new ViewportManager(this.canvas);
+    this.resolution = new AdaptiveResolution(
+      typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+      safeLocalStorage(),
+      (cap) => this.viewport.setDprCap(cap)
+    );
+    this.viewport.setDprCap(this.resolution.getCap());
     this.renderer = new Renderer(this.canvas);
   }
 
@@ -382,6 +394,7 @@ class RicochetMinerApp {
     this.loop = new GameLoop({
       onFixedUpdate: (dt) => this.fixedUpdate(dt),
       onRender: (_alpha, rawDt) => this.render(rawDt),
+      onFrameTime: (ms) => this.resolution.sample(ms),
       onVisibilityBlur: () => {
         this.input?.setLocked(false);
       },
@@ -1242,7 +1255,8 @@ class RicochetMinerApp {
 
   /** "Come back tomorrow" lines on the Run Summary. */
   private buildRetentionLines(): Array<{ text: string; iconUrl?: string; actionLabel?: string; onAction?: () => void }> {
-    if (this.save.runsCompleted < 1) return [];
+    // A player 20 seconds in has no use for "come back tomorrow" yet
+    if (this.save.runsCompleted < RETENTION_STRIP_MIN_RUNS) return [];
     const lines: Array<{ text: string; iconUrl?: string; actionLabel?: string; onAction?: () => void }> = [];
     if (!this.save.loginStreak.claimedToday) {
       lines.push({
@@ -2132,6 +2146,14 @@ class RicochetMinerApp {
           getChips: () => pickQuickUpgrades(this.save, this.economy),
           onBuy: (id) => this.quickBuy(id),
           getAffordableCount: () => UPGRADES.filter((u) => this.economy.canAfford(this.save, u.id)).length,
+          guide: (() => {
+            const id = firstUpgradeGuide(
+              this.save.runsCompleted,
+              this.save.upgrades,
+              this.economy.canAfford(this.save, 'damage')
+            );
+            return id ? { id, hint: i18n.t('guide_first_upgrade') } : undefined;
+          })(),
         },
         onStartZeroMeterRun: () => {
           this.progression.selectBiome(this.save, 0);
@@ -2501,6 +2523,11 @@ class RicochetMinerApp {
   }
 
   private render(rawDt: number): void {
+    const focus = this.save.runsCompleted < FTUE_FOCUS_RUNS;
+    if (focus !== this.newPlayerFocus) {
+      this.newPlayerFocus = focus;
+      this.hud.setNewPlayerFocus(focus);
+    }
     const selectedBiome = this.progression.getSelectedBiome(this.save);
     const viewDepth =
       selectedBiome.startDepthM +

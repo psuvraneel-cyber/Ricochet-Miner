@@ -49,11 +49,11 @@ describe('v1.1 Tier 2 — economy curve', () => {
     for (let lv = 1; lv < 44; lv++) expect(calcOrbRadius(lv + 1)).toBeGreaterThan(calcOrbRadius(lv));
   });
 
-  it('keeps midgame ads out of the first 5 minutes and off short runs', () => {
-    expect(AD_CONFIG.MIDGAME_GRACE_PERIOD_S).toBe(300);
+  it('keeps midgame ads out of the first 8 minutes and off short runs', () => {
+    expect(AD_CONFIG.MIDGAME_GRACE_PERIOD_S).toBe(480);
     expect(AD_CONFIG.MIDGAME_MIN_RUN_S).toBe(20);
     const m = new MonetizationSystem();
-    m.updateSessionTime(299);
+    m.updateSessionTime(479);
     expect(m.canShowMidgameAd()).toBe(false);
     m.updateSessionTime(2);
     expect(m.canShowMidgameAd()).toBe(true);

@@ -487,6 +487,15 @@ export class HUDController {
     this.touchInput = touch;
   }
 
+  /**
+   * First-runs focus: hide secondary buttons (achievements, quests, streak, leaderboard, gold rush,
+   * aim-mode, overclock, profile / full-shaft pills) so a brand-new player sees only the shaft,
+   * coins and Upgrades. They reveal together once the core loop has been played.
+   */
+  setNewPlayerFocus(on: boolean): void {
+    this.root.classList.toggle('rm-newbie', on);
+  }
+
   updateSlamPrompt(visible: boolean, screenX: number = 0, screenY: number = 0): void {
     if (!visible) {
       if (this.slamPromptEl.style.display !== 'none') this.slamPromptEl.style.display = 'none';
