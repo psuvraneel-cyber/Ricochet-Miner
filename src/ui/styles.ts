@@ -171,6 +171,42 @@ export function injectGameStyles(): void {
       filter: grayscale(0.35) brightness(0.85);
       cursor: default;
     }
+    /* First-summary guide: the one upgrade we want a brand-new player to buy */
+    .rm-quick-chip.rm-quick-guide {
+      position: relative;
+      z-index: 1;
+      animation: rmGuidePulse 1.1s ease-in-out infinite;
+    }
+    .rm-quick-hint {
+      text-align: center;
+      font-weight: 900;
+      font-size: 15px;
+      color: #fde047;
+      text-shadow: 0 2px 0 rgba(0, 0, 0, 0.6);
+      margin: 2px 0 6px;
+      animation: rmGuideBob 0.9s ease-in-out infinite;
+    }
+    @keyframes rmGuidePulse {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(253, 224, 71, 0.9); transform: scale(1); }
+      50% { box-shadow: 0 0 0 6px rgba(253, 224, 71, 0); transform: scale(1.06); }
+    }
+    @keyframes rmGuideBob {
+      0%, 100% { transform: translateY(0); }
+      50% { transform: translateY(3px); }
+    }
+    /* First-runs focus mode (HUDController.setNewPlayerFocus) */
+    .rm-newbie [data-hud="achievements"],
+    .rm-newbie [data-hud="quests"],
+    .rm-newbie [data-hud="login"],
+    .rm-newbie [data-hud="leaderboard"],
+    .rm-newbie [data-hud="elevator"],
+    .rm-newbie [data-hud="goldrush"],
+    .rm-newbie [data-hud="aim-mode"],
+    .rm-newbie [data-hud="user-pill"],
+    .rm-newbie [data-hud="overclock"],
+    .rm-newbie .rm-fullshaft-pill {
+      display: none !important;
+    }
     .rm-quick-chip.rm-quick-spike {
       border-color: #fde047;
     }

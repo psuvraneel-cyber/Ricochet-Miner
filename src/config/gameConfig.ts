@@ -243,6 +243,21 @@ export const VAULT_INTERVAL_METERS = 50;
 export const FIRST_VAULT_DEPTH_M = 50;
 /** Only the first vault broken in a run opens a Relic Draft; later vaults just pay out. */
 export const MAX_VAULT_DRAFTS_PER_RUN = 1;
+
+/** First-minute focus: secondary HUD buttons stay hidden until this many runs are completed. */
+export const FTUE_FOCUS_RUNS = 2;
+/** The run summary's "come back tomorrow" strip appears from this many completed runs. */
+export const RETENTION_STRIP_MIN_RUNS = 3;
+
+/** Upgrade a brand-new player is pointed at on the first run summary (or null for none). */
+export function firstUpgradeGuide(
+  runsCompleted: number,
+  levels: Record<string, number>,
+  canAffordDamage: boolean
+): 'damage' | null {
+  if (runsCompleted !== 1 || !canAffordDamage) return null;
+  return Object.values(levels).every((lv) => lv <= 1) ? 'damage' : null;
+}
 /** Per-biome Boss Gate core HP scale: Biome 1's gate lands before the 5-6 min churn cliff. */
 export const BOSS_CORE_HP_SCALE_BY_BIOME: readonly number[] = [0.6, 1, 1, 1, 1, 1];
 export const PRESTIGE_UNLOCK_DEPTH_M = 1300;
