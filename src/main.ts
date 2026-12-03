@@ -44,7 +44,7 @@ import type { ChunkSpriteKey } from './rendering/SpriteAtlas';
 import { ArtifactSystem } from './systems/ArtifactSystem';
 import { HitChain } from './systems/HitChain';
 import { VaultDraftGate } from './systems/VaultDraftGate';
-import { FirstSessionDirector, bossAheadRemaining, isBladeUpgradeLaunch } from './systems/FirstSession';
+import { CORE_UPGRADES, FirstSessionDirector, bossAheadRemaining, isBladeUpgradeLaunch } from './systems/FirstSession';
 import {
   AIM_BONUS_CONFIG,
   AimShotTracker,
@@ -183,6 +183,9 @@ class RicochetMinerApp {
   /** First-session script (decided once per session from the save at boot). */
   private firstSession = new FirstSessionDirector(0);
   private lastVolleyOrbs: number | null = null;
+  /** Boss gate reveal card already shown for this shaft. */
+  private bossIntroShown = false;
+  private bossCardEl!: HTMLDivElement;
   private renderer: Renderer;
   private physics = new PhysicsEngine();
   private particles = new ParticlePool();
@@ -468,6 +471,18 @@ class RicochetMinerApp {
       this.ftue.updateLayout(layout);
     });
 
+    this.bossCardEl = document.createElement('div');
+    this.bossCardEl.className = 'rm-boss-card';
+    this.bossCardEl.style.display = 'none';
+    const bossTitle = document.createElement('div');
+    bossTitle.className = 'rm-boss-card-title';
+    bossTitle.textContent = i18n.t('boss_card_title');
+    const bossSub = document.createElement('div');
+    bossSub.className = 'rm-boss-card-sub';
+    bossSub.textContent = i18n.t('boss_card_sub');
+    this.bossCardEl.append(bossTitle, bossSub);
+    this.uiRoot.appendChild(this.bossCardEl);
+
     this.chainEl = document.createElement('div');
     this.chainEl.className = 'rm-chain';
     this.chainEl.style.display = 'none';
@@ -739,7 +754,8 @@ class RicochetMinerApp {
         const st = this.stateMachine.state;
         if (st === 'AIMING' || st === 'RUN_SUMMARY') {
           // 1-6 hotkeys buy core upgrades straight from aiming / the run summary
-          const quickSpec = UPGRADES[slotIndex];
+          const allowed = this.focusUpgrades();
+          const quickSpec = (allowed ? UPGRADES.filter((u) => allowed.includes(u.id)) : UPGRADES)[slotIndex];
           if (quickSpec && this.quickBuy(quickSpec.id)) {
             this.quickDock.flash(quickSpec.id);
             this.summary.refreshQuick();
@@ -999,7 +1015,7 @@ class RicochetMinerApp {
         this.lastProgressRunS = this.runElapsedS;
         this.progression.recordBossCoreDamage(this.save, biomeIndex, coreIndex, hpLeft);
       },
-      onBossGateBroken: (biomeIndex) => {
+      onBossGateBroken: (biomeIndex, gateRow) => {
         if (biomeIndex >= ASCENSION_CONFIG.FINAL_BIOME_INDEX) {
           this.clearedBiome6ThisRun = true;
           const res = this.progression.completeFinalGateClear(
@@ -1039,6 +1055,19 @@ class RicochetMinerApp {
         this.juice.triggerHitStop(0.05);
         this.juice.triggerShake(8);
         PlatformSDK.happytime();
+        // The final hit plays in slow motion: the gate shatters into a coin shower
+        {
+          const gx = PHYSICS_CONFIG.SHAFT_WIDTH * 0.5;
+          const gy = gateRow * PHYSICS_CONFIG.TILE_SIZE + PHYSICS_CONFIG.TILE_SIZE * 0.5;
+          this.cinematicTimerS = Math.max(this.cinematicTimerS, 1.1);
+          this.juice.triggerZoomPunch(0.08);
+          this.juice.triggerVignette(0.45);
+          this.floatingText.spawn(gx, gy - 40, i18n.t('boss_shattered'), '#fde047', 1.9);
+          this.spawnCoinShower(gx, gy, 30);
+          this.particles.emitBurst(gx, gy, 40, '#fde047', 120, 420, 6, 1.1);
+          this.particles.emitBurst(gx - 160, gy, 24, '#f97316', 100, 360, 5, 1.0);
+          this.particles.emitBurst(gx + 160, gy, 24, '#f97316', 100, 360, 5, 1.0);
+        }
         const unlockedBiome = this.progression.unlockNextBiome(this.save, biomeIndex);
         this.generator.updateOptions({ unlockedBiomeIndex: this.save.unlockedBiomeIndex });
         const newlyUnlockedIds = this.skins.checkAndUnlockEligibleSkins(this.save);
@@ -1391,6 +1420,7 @@ class RicochetMinerApp {
   }
 
   private registerFrenzyHit(): void {
+    if (this.inFocus()) return;
     const t = this.runElapsedS;
     const times = this.frenzyHitTimes;
     times.push(t);
@@ -1403,6 +1433,7 @@ class RicochetMinerApp {
   }
 
   private registerFrenzyTnt(): void {
+    if (this.inFocus()) return;
     const t = this.runElapsedS;
     const times = this.frenzyTntTimes;
     times.push(t);
@@ -1467,7 +1498,10 @@ class RicochetMinerApp {
     if (key === this.quickDockKey) return;
     this.quickDockKey = key;
     this.quickDock.el.classList.toggle('rm-quick-dock-desktop', desktop);
-    this.quickDock.render(desktop ? pickCoreUpgrades(this.save, this.economy) : pickQuickUpgrades(this.save, this.economy));
+    const allowed = this.focusUpgrades();
+    this.quickDock.render(
+      desktop ? pickCoreUpgrades(this.save, this.economy, allowed) : pickQuickUpgrades(this.save, this.economy, 3, allowed)
+    );
     if (!desktop) {
       // Sit just above the bottom console, whose height varies with width & language
       const consoleEl = this.uiRoot.querySelector('.rm-arcade-console') as HTMLElement | null;
@@ -1588,7 +1622,7 @@ class RicochetMinerApp {
   }
 
   private activateOverclock(): void {
-    if (this.stateMachine.state !== 'RUNNING') return;
+    if (this.stateMachine.state !== 'RUNNING' || this.inFocus()) return;
     if (this.overclockTimerS > 0 || this.overclockCharges <= 0) {
       this.audio.playError();
       return;
@@ -1639,6 +1673,7 @@ class RicochetMinerApp {
       this.coins[i].alive = false;
     }
     this.cameraY = 0;
+    this.bossIntroShown = false;
     this.drone.y = 120;
     this.particles.clear();
     this.floatingText.clear();
@@ -1667,6 +1702,8 @@ class RicochetMinerApp {
       ftueCluster: firstRun && !goldRush,
       oreBoost: goldRush ? RETENTION_CONFIG.GOLD_RUSH_ORE_BOOST : 0,
       earlyVaultDepthM: this.firstSession.earlyVaultDepthM(this.save.runsCompleted, this.save.stats.vaultsBroken),
+      introStage: goldRush ? undefined : this.firstSession.introStage(this.save.runsCompleted),
+      noOverclockPickups: this.inFocus(),
     });
     this.generator.ensureChunksUpToRow(24, this.entities);
     this.renderer.prefetchForBiome(this.progression.getSelectedBiome(this.save).index, this.save.equippedSkin);
@@ -1794,6 +1831,30 @@ class RicochetMinerApp {
     if (aimed && this.bullseyeId !== null) this.aimShot.start(aimed.id);
     else this.aimShot.cancel();
     if (newBlade) this.celebrateNewBlade(totalOrbs);
+  }
+
+  /** New-player focus window: only the core game (see FirstSession.FOCUS_S). */
+  private inFocus(): boolean {
+    return this.firstSession.isFocus(this.monetization.getSessionElapsedS());
+  }
+
+  private focusUpgrades(): readonly UpgradeId[] | undefined {
+    return this.inFocus() ? (CORE_UPGRADES as readonly UpgradeId[]) : undefined;
+  }
+
+  /** First sight of a boss gate this shaft: title card, riser, music shifts with bossActiveForAudio. */
+  private showBossIntro(): void {
+    this.bossIntroShown = true;
+    this.audio.playRiser();
+    this.juice.triggerVignette(0.3);
+    this.juice.triggerShake(3);
+    this.bossCardEl.style.display = 'block';
+    this.bossCardEl.classList.remove('rm-boss-card-anim');
+    void this.bossCardEl.offsetWidth; // restart the CSS animation
+    this.bossCardEl.classList.add('rm-boss-card-anim');
+    window.setTimeout(() => {
+      this.bossCardEl.style.display = 'none';
+    }, 2200);
   }
 
   /** A freshly bought blade gets its own moment: brief slow-mo while the volley fans out. */
@@ -2251,7 +2312,7 @@ class RicochetMinerApp {
         nextGoal: computeNextGoal(this.save, this.economy),
         retention: this.buildRetentionLines(),
         quick: {
-          getChips: () => pickQuickUpgrades(this.save, this.economy),
+          getChips: () => pickQuickUpgrades(this.save, this.economy, 3, this.focusUpgrades()),
           onBuy: (id) => this.quickBuy(id),
           getAffordableCount: () => UPGRADES.filter((u) => this.economy.canAfford(this.save, u.id)).length,
           guide: (() => {
@@ -2442,6 +2503,7 @@ class RicochetMinerApp {
       },
     };
 
+    this.shop.focusUpgrades = this.focusUpgrades() ?? null;
     this.shop.open(
       this.save,
       this.economy,
@@ -2638,7 +2700,7 @@ class RicochetMinerApp {
   }
 
   private render(rawDt: number): void {
-    const focus = this.save.runsCompleted < FTUE_FOCUS_RUNS;
+    const focus = this.save.runsCompleted < FTUE_FOCUS_RUNS || this.inFocus();
     if (focus !== this.newPlayerFocus) {
       this.newPlayerFocus = focus;
       this.hud.setNewPlayerFocus(focus);
@@ -2705,6 +2767,16 @@ class RicochetMinerApp {
       (gateHp < gateMaxHp - 0.5 ||
         (gateY >= this.cameraY - 40 && gateY <= this.cameraY + viewHeightWorld + 60));
     this.bossActiveForAudio = bossNear || gateVisibleOrDamaged;
+    if (
+      !this.bossIntroShown &&
+      this.stateMachine.state === 'RUNNING' &&
+      gateRow >= 0 &&
+      gateCoresAlive > 0 &&
+      gateY >= this.cameraY - 40 &&
+      gateY <= this.cameraY + viewHeightWorld - 120
+    ) {
+      this.showBossIntro();
+    }
 
     this.hud.update({
       coins: this.save.coins,

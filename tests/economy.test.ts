@@ -24,7 +24,7 @@ describe('EconomySystem & GDD Curves', () => {
     }
   });
 
-  it('guarantees a straight-down Run 1 affords Drill Damage Lv.2 (v1.1 cost: 15)', () => {
+  it('guarantees a straight-down Run 1 affords Drill Damage Lv.2 (v2 cost: 30)', () => {
     const engine = new PhysicsEngine();
     const gen = new ShaftGenerator({
       baseRowOffset: 0,
@@ -55,7 +55,7 @@ describe('EconomySystem & GDD Curves', () => {
     const eco = new EconomySystem();
     const save = createDefaultSave();
     const firstUpgradeCost = eco.getUpgradeCost(save, 'damage');
-    expect(firstUpgradeCost).toBe(15);
+    expect(firstUpgradeCost).toBe(30);
     expect(earned).toBeGreaterThanOrEqual(firstUpgradeCost);
     expect(earned).toBeLessThan(500); // Anti-inflation check on shallow Run 1
   });

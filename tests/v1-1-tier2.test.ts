@@ -34,10 +34,10 @@ function layout(opts: { seed?: number; ftueCluster?: boolean; rows?: number }): 
 const sig = (e: BlockEntity[]) => e.map((b) => `${b.kind}@${b.col},${b.row}`).join('|');
 
 describe('v1.1 Tier 2 — economy curve', () => {
-  it('makes the 2nd blade reachable early and the first damage upgrade cheap', () => {
+  it('makes the 2nd blade the first big spike and the first damage upgrade affordable after run 1', () => {
     const save = createDefaultSave(1);
-    expect(economy.getUpgradeCost(save, 'multiorb')).toBe(90);
-    expect(economy.getUpgradeCost(save, 'damage')).toBe(15);
+    expect(economy.getUpgradeCost(save, 'multiorb')).toBe(105);
+    expect(economy.getUpgradeCost(save, 'damage')).toBe(30); // v2: early levels x2 (run 1 pays 40+)
     expect(economy.getEffectiveMaxBounces(save)).toBe(10);
   });
 
@@ -122,7 +122,7 @@ describe('v1.1 Tier 2 — quick upgrades', () => {
     if (dmg) expect(dmg.delta).toBe(`${calcDrillDamage(1)} → ${Math.round(calcDrillDamage(2) * 10) / 10}`);
     const spike = chips.find((c) => c.id === 'multiorb')!;
     expect(spike.affordable).toBe(false);
-    expect(spike.progress).toBeCloseTo(45 / 90, 5);
+    expect(spike.progress).toBeCloseTo(45 / 105, 5);
   });
 
   it('desktop strip lists the 6 core upgrades in shop order with 1-6 hotkeys', () => {
@@ -148,8 +148,8 @@ describe('v1.1 Tier 2 — next goal', () => {
     save.coins = 30;
     const blades = computeNextGoal(save, economy);
     expect(blades.kind).toBe('blades');
-    expect(blades.text).toContain('60');
-    expect(blades.progress).toBeCloseTo(30 / 90, 5);
+    expect(blades.text).toContain('75');
+    expect(blades.progress).toBeCloseTo(30 / 105, 5);
 
     save.coins = 500; // can already afford the next blade -> fall through to depth
     save.maxDepthMeters = 112;

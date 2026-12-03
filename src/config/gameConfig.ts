@@ -259,7 +259,7 @@ export function firstUpgradeGuide(
   return Object.values(levels).every((lv) => lv <= 1) ? 'damage' : null;
 }
 /** Per-biome Boss Gate core HP scale: Biome 1's gate lands before the 5-6 min churn cliff. */
-export const BOSS_CORE_HP_SCALE_BY_BIOME: readonly number[] = [0.6, 1, 1, 1, 1, 1];
+export const BOSS_CORE_HP_SCALE_BY_BIOME: readonly number[] = [0.8, 1, 1, 1, 1, 1];
 export const PRESTIGE_UNLOCK_DEPTH_M = 1300;
 export const PRESTIGE_BONUS_PER_LEVEL = 0.5;
 
@@ -445,6 +445,16 @@ export const BIOMES: readonly BiomeSpec[] = [
   },
 ];
 
+/**
+ * v2 pacing (Dec 2026): early levels cost more, so the first minutes are a few big, earned jumps
+ * instead of a stream of cheap buys. Level 1 costs EARLY_COST_MULT x the base, fading linearly to
+ * 1x by level EARLY_COST_FADE_LEVELS, so the late game (and its balance tests) is unchanged.
+ * Before this, a scripted new player bought ~28 upgrades a minute and beat the first boss at
+ * ~1:40-2:10. Tuned with the real-build playtest bot (see the PR for the timings).
+ */
+export const EARLY_COST_MULT = 2;
+export const EARLY_COST_FADE_LEVELS = 12;
+
 export const UPGRADES: readonly UpgradeSpec[] = [
   {
     id: 'damage',
@@ -468,8 +478,9 @@ export const UPGRADES: readonly UpgradeSpec[] = [
     id: 'multiorb',
     nameKey: 'upg_multiorb',
     descKey: 'upg_multiorb_desc',
-    // v1.1: 2nd blade by ~run 3-4 (was 480 -> ~minute 10 for an average player)
-    baseCost: 90,
+    // The 2nd blade is the first big power spike (~1:00 into a new player's session); its price is
+    // set directly and it skips the early-cost multiplier.
+    baseCost: 105,
     growthRate: 1.65,
     maxLevel: 16,
     icon: 'orb',
@@ -851,7 +862,10 @@ export function calcUpgradeCost(spec: UpgradeSpec, currentLevel: number): number
   if (spec.id === 'dronebay' && currentLevel <= 0) {
     return Math.floor(spec.baseCost * 0.6);
   }
-  return Math.floor(spec.baseCost * Math.pow(spec.growthRate, Math.max(0, currentLevel - 1)));
+  const level = Math.max(1, currentLevel);
+  const fade = Math.max(0, Math.min(1, (level - 1) / (EARLY_COST_FADE_LEVELS - 1)));
+  const early = spec.id === 'multiorb' ? 1 : EARLY_COST_MULT + (1 - EARLY_COST_MULT) * fade;
+  return Math.floor(spec.baseCost * early * Math.pow(spec.growthRate, Math.max(0, currentLevel - 1)));
 }
 
 export function calcMagPulseCooldownS(overclockCoreLevel: number): number {

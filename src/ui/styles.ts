@@ -311,6 +311,41 @@ export function injectGameStyles(): void {
       padding: 4px 10px;
       text-align: center;
     }
+    /* Boss gate reveal: big title card that slams in, holds, and fades */
+    .rm-boss-card {
+      position: absolute;
+      left: calc(var(--rm-shaft-x, 0px) + var(--rm-shaft-w, 400px) / 2);
+      top: calc(var(--rm-top-offset, 0px) + 170px);
+      transform: translateX(-50%);
+      z-index: 40;
+      pointer-events: none;
+      text-align: center;
+      white-space: nowrap;
+    }
+    .rm-boss-card-title {
+      font-family: 'Lilita One', 'Fredoka', system-ui, sans-serif;
+      font-size: 44px;
+      color: #fecaca;
+      letter-spacing: 2px;
+      text-shadow: 0 4px 0 #450a0a, 0 0 18px rgba(239, 68, 68, 0.8);
+    }
+    .rm-boss-card-sub {
+      margin-top: 2px;
+      font-family: 'Lilita One', 'Fredoka', system-ui, sans-serif;
+      font-size: 17px;
+      color: #fef3c7;
+      text-shadow: 0 2px 0 #1a1310;
+    }
+    .rm-boss-card-anim {
+      animation: rmBossCard 2.2s ease-out forwards;
+    }
+    @keyframes rmBossCard {
+      0% { opacity: 0; transform: translateX(-50%) scale(2.2); }
+      12% { opacity: 1; transform: translateX(-50%) scale(0.94); }
+      20% { transform: translateX(-50%) scale(1); }
+      80% { opacity: 1; transform: translateX(-50%) scale(1); }
+      100% { opacity: 0; transform: translateX(-50%) scale(1.04); }
+    }
     /* Frenzy: just the pill (the flickering screen-edge glow was removed) */
     .rm-frenzy {
       position: absolute;

@@ -69,8 +69,13 @@ export function describeUpgradeDelta(save: SaveData, id: UpgradeId, level: numbe
  * the best-value affordable buy, and the cheapest affordable buy, then fills with the cheapest
  * remaining. Affordable chips sort first.
  */
-export function pickQuickUpgrades(save: SaveData, economy: EconomySystem, max: number = 3): QuickUpgradeChip[] {
-  const open = UPGRADES.filter((u) => !economy.isMaxLevel(save, u.id)).map((u) => {
+export function pickQuickUpgrades(
+  save: SaveData,
+  economy: EconomySystem,
+  max: number = 3,
+  allowed?: readonly UpgradeId[]
+): QuickUpgradeChip[] {
+  const open = UPGRADES.filter((u) => !economy.isMaxLevel(save, u.id) && (!allowed || allowed.includes(u.id))).map((u) => {
     const level = economy.getLevel(save, u.id);
     const cost = economy.getUpgradeCost(save, u.id);
     return { id: u.id, level, cost, affordable: save.coins >= cost };
@@ -106,8 +111,9 @@ export function pickQuickUpgrades(save: SaveData, economy: EconomySystem, max: n
 }
 
 /** Fixed rows for the six core upgrades in shop order, labelled with their 1-6 hotkeys. */
-export function pickCoreUpgrades(save: SaveData, economy: EconomySystem): QuickUpgradeChip[] {
-  return UPGRADES.slice(0, 6).map((u, i) => {
+export function pickCoreUpgrades(save: SaveData, economy: EconomySystem, allowed?: readonly UpgradeId[]): QuickUpgradeChip[] {
+  const specs = allowed ? UPGRADES.filter((u) => allowed.includes(u.id)) : UPGRADES.slice(0, 6);
+  return specs.map((u, i) => {
     const level = economy.getLevel(save, u.id);
     const maxed = economy.isMaxLevel(save, u.id);
     const cost = maxed ? 0 : economy.getUpgradeCost(save, u.id);

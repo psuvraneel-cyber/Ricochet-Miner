@@ -87,3 +87,86 @@ describe('v1.5 first-session script', () => {
     }
   });
 });
+
+import { pickCoreUpgrades, pickQuickUpgrades } from '../src/systems/QuickUpgrades';
+import { CORE_UPGRADES } from '../src/systems/FirstSession';
+import { createDefaultSave } from '../src/sdk/SaveManager';
+import { EconomySystem } from '../src/systems/EconomySystem';
+
+function kindsFor(opts: { introStage?: number; noOverclockPickups?: boolean; seeds?: number[] }): Set<string> {
+  const kinds = new Set<string>();
+  for (const seed of opts.seeds ?? [3, 17, 91, 404, 777]) {
+    const gen = new ShaftGenerator({ baseRowOffset: 0, luckLevel: 1, bossGateHpByBiome: {}, unlockedBiomeIndex: 0, seed, ftueCluster: false, introStage: opts.introStage, noOverclockPickups: opts.noOverclockPickups });
+    const entities: BlockEntity[] = [];
+    gen.ensureChunksUpToRow(48, entities);
+    for (const e of entities) kinds.add(e.kind);
+  }
+  return kinds;
+}
+
+describe('v2 first 3 minutes: one new thing at a time', () => {
+  it('runs 1-2: stone, gold and TNT only (no bumpers, pickups or granite)', () => {
+    for (const stage of [0, 1]) {
+      const k = kindsFor({ introStage: stage });
+      expect(k.has('tnt') && k.has('ore') && k.has('strata')).toBe(true);
+      for (const banned of ['bumper', 'granite', 'pickup_split', 'pickup_magnet', 'pickup_overclock']) expect(k.has(banned), `stage ${stage} ${banned}`).toBe(false);
+    }
+  });
+
+  it('run 3 adds bumpers; run 5 on is the full shaft', () => {
+    const s2 = kindsFor({ introStage: 2 });
+    expect(s2.has('bumper')).toBe(true);
+    expect(s2.has('granite')).toBe(false);
+    const full = kindsFor({});
+    expect(full.has('bumper') && full.has('granite')).toBe(true);
+    expect([...full].some((x) => x.startsWith('pickup_'))).toBe(true);
+  });
+
+  it('turns Overclock pickups into magnets while new players have no Overclock', () => {
+    expect(kindsFor({ seeds: Array.from({ length: 30 }, (_, i) => i + 1) }).has('pickup_overclock')).toBe(true);
+    expect(kindsFor({ noOverclockPickups: true, seeds: Array.from({ length: 30 }, (_, i) => i + 1) }).has('pickup_overclock')).toBe(false);
+  });
+
+  it('intro stage follows completed runs and stops once the shaft is complete', () => {
+    const d = new FirstSessionDirector(0);
+    expect([0, 1, 2, 3].map((r) => d.introStage(r))).toEqual([0, 1, 2, 3]);
+    expect(d.introStage(FIRST_SESSION.INTRO.PICKUPS_FROM_RUN)).toBeUndefined();
+    expect(new FirstSessionDirector(50).introStage(0)).toBeUndefined();
+  });
+
+  it('focus window: 8 minutes for new players only', () => {
+    expect(new FirstSessionDirector(0).isFocus(FIRST_SESSION.FOCUS_S - 1)).toBe(true);
+    expect(new FirstSessionDirector(0).isFocus(FIRST_SESSION.FOCUS_S)).toBe(false);
+    expect(new FirstSessionDirector(50).isFocus(0)).toBe(false);
+  });
+
+  it('upgrade chips and the desktop strip offer only the core upgrades during focus', () => {
+    const save = createDefaultSave(1);
+    save.coins = 1e9;
+    const economy = new EconomySystem();
+    const allowed = CORE_UPGRADES as readonly import('../src/config/gameConfig').UpgradeId[];
+    for (const c of pickQuickUpgrades(save, economy, 3, allowed)) expect(allowed).toContain(c.id);
+    const strip = pickCoreUpgrades(save, economy, allowed);
+    expect(strip.map((c) => c.id)).toEqual(['damage', 'bounces', 'multiorb', 'orbsize', 'orevalue']);
+    expect(strip.map((c) => c.hotkey)).toEqual(['1', '2', '3', '4', '5']);
+  });
+});
+
+import { EARLY_COST_FADE_LEVELS, EARLY_COST_MULT, UPGRADES, calcUpgradeCost } from '../src/config/gameConfig';
+
+describe('v2 pacing: early levels cost more, late game unchanged', () => {
+  const spec = (id: string) => UPGRADES.find((u) => u.id === id)!;
+  const plain = (id: string, lvl: number) => Math.floor(spec(id).baseCost * Math.pow(spec(id).growthRate, lvl - 1));
+
+  it('level 1 costs EARLY_COST_MULT x the base, fading to 1x by the fade level', () => {
+    expect(calcUpgradeCost(spec('damage'), 1)).toBe(Math.floor(spec('damage').baseCost * EARLY_COST_MULT));
+    expect(calcUpgradeCost(spec('damage'), EARLY_COST_FADE_LEVELS)).toBe(plain('damage', EARLY_COST_FADE_LEVELS));
+    expect(calcUpgradeCost(spec('damage'), 30)).toBe(plain('damage', 30));
+    for (let l = 1; l < 40; l++) expect(calcUpgradeCost(spec('bounces'), l + 1)).toBeGreaterThan(calcUpgradeCost(spec('bounces'), l));
+  });
+
+  it('the 2nd blade keeps its own price (no early multiplier)', () => {
+    expect(calcUpgradeCost(spec('multiorb'), 1)).toBe(105);
+    expect(calcUpgradeCost(spec('multiorb'), 3)).toBe(plain('multiorb', 3));
+  });
+});

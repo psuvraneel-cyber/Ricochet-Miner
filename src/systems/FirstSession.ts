@@ -19,12 +19,19 @@ export const FIRST_SESSION = {
   /** The Treasure Goblin is guaranteed from this run (runs completed at launch) until it appears once. */
   GOBLIN_FROM_RUN: 3,
   /** From this run, a player who has never broken a vault gets one at EARLY_VAULT_DEPTH_M (row 10, in view). */
-  EARLY_VAULT_FROM_RUN: 6,
+  EARLY_VAULT_FROM_RUN: 10,
   EARLY_VAULT_DEPTH_M: 25,
   /** First time the depth record passes this in the first biome: "boss gate ahead". */
   BOSS_AHEAD_DEPTH_M: 100,
   BOSS_GATE_DEPTH_M: 150,
+  /** For this long, new players see only the core game: no Frenzy, Overclock, drone, quests, skins tab, extra upgrades. */
+  FOCUS_S: 480,
+  /** Shaft contents unlock one step per completed run (see introStage). */
+  INTRO: { BUMPERS_FROM_RUN: 2, PICKUPS_FROM_RUN: 4, GRANITE_FROM_RUN: 4 },
 } as const;
+
+/** The upgrades a new player sees during the focus window: each one is a clear, visible jump. */
+export const CORE_UPGRADES = ['damage', 'bounces', 'multiorb', 'orbsize', 'orevalue'] as const;
 
 export class FirstSessionDirector {
   private readonly active: boolean;
@@ -36,6 +43,20 @@ export class FirstSessionDirector {
 
   isActive(): boolean {
     return this.active;
+  }
+
+  /** New players see only the core game for the first FOCUS_S seconds of the session. */
+  isFocus(sessionElapsedS: number): boolean {
+    return this.active && sessionElapsedS < FIRST_SESSION.FOCUS_S;
+  }
+
+  /**
+   * Shaft intro stage for this run: run 1 is stone, gold and TNT; bumpers arrive on run 3,
+   * pickups and granite on run 5. undefined = no restriction (everything, as before).
+   */
+  introStage(runsCompleted: number): number | undefined {
+    if (!this.active || runsCompleted >= FIRST_SESSION.INTRO.PICKUPS_FROM_RUN) return undefined;
+    return runsCompleted;
   }
 
   /** Rewarded-ad offers stay hidden during a new player's first minutes. */
