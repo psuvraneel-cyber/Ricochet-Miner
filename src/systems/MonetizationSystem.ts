@@ -9,6 +9,10 @@ export class MonetizationSystem {
   private lastFreeUpgradeAt = -99;
   private lastOverdriveAt = -99;
 
+  getSessionElapsedS(): number {
+    return this.sessionElapsedS;
+  }
+
   updateSessionTime(dt: number): void {
     this.sessionElapsedS += dt;
   }

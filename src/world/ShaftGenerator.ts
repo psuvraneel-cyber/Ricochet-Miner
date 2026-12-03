@@ -23,6 +23,15 @@ export interface ShaftGeneratorOptions {
   ftueCluster?: boolean;
   /** Extra probability band converted to ore in procedural rows (Daily Gold Rush). */
   oreBoost?: number;
+  /** First-session extra vault at this depth (so a new player's first relic draft comes on time). */
+  earlyVaultDepthM?: number;
+  /**
+   * First-session intro stage (runs completed): one new thing at a time. Bumpers from stage 2,
+   * pickups and granite from stage 4. undefined = everything.
+   */
+  introStage?: number;
+  /** No Overclock pickups (new players don't have Overclock yet): they become magnets. */
+  noOverclockPickups?: boolean;
 }
 
 export class ShaftGenerator {
@@ -64,6 +73,7 @@ export class ShaftGenerator {
     const startRow = chunkIndex * PHYSICS_CONFIG.CHUNK_ROWS;
     const endRow = startRow + PHYSICS_CONFIG.CHUNK_ROWS - 1;
     const { tntChance, bumperChance } = calcLuckWeights(this.options.luckLevel);
+    const stage = this.options.introStage;
 
     // Reserve top 3 rows of chunk 0 for launcher clearance, and keep Row 3 completely empty on Run 1 FTUE
     const ftue = this.options.ftueCluster !== false;
@@ -106,7 +116,10 @@ export class ShaftGenerator {
       const isVaultRow =
         globalRow > 8 &&
         (Math.floor(depthMeters / VAULT_INTERVAL_METERS) > Math.floor(prevDepth / VAULT_INTERVAL_METERS) ||
-          (depthMeters >= FIRST_VAULT_DEPTH_M && prevDepth < FIRST_VAULT_DEPTH_M));
+          (depthMeters >= FIRST_VAULT_DEPTH_M && prevDepth < FIRST_VAULT_DEPTH_M) ||
+          (this.options.earlyVaultDepthM !== undefined &&
+            depthMeters >= this.options.earlyVaultDepthM &&
+            prevDepth < this.options.earlyVaultDepthM));
 
       if (isVaultRow) {
         const vaultCol = this.rng.int(2, PHYSICS_CONFIG.GRID_COLS - 4);
@@ -136,9 +149,12 @@ export class ShaftGenerator {
             spawnedPickupInRow = true;
             this.lastPickupRow = row;
             const pRoll = this.rng.next();
-            const pickupKind: EntityKind =
+            let pickupKind: EntityKind =
               pRoll < 0.4 ? 'pickup_split' : pRoll < 0.75 ? 'pickup_magnet' : 'pickup_overclock';
-            entities.push(this.createBlock(pickupKind, col, row, depthMeters, biome.index));
+            if (pickupKind === 'pickup_overclock' && this.options.noOverclockPickups) pickupKind = 'pickup_magnet';
+            if (stage === undefined || stage >= 4) {
+              entities.push(this.createBlock(pickupKind, col, row, depthMeters, biome.index));
+            }
           }
           continue;
         }
@@ -168,6 +184,10 @@ export class ShaftGenerator {
           kind = 'strata';
         }
 
+        if (stage !== undefined) {
+          if (kind === 'bumper' && stage < 2) kind = 'strata';
+          if (kind === 'granite' && stage < 4) kind = 'strata';
+        }
         entities.push(this.createBlock(kind, col, row, depthMeters, biome.index));
       }
     }

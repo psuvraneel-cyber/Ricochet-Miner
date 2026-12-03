@@ -154,6 +154,8 @@ export class Renderer {
       );
     }
 
+    this.renderAmbientGlints(ctx, scene.entities, minVisibleY, maxVisibleY, scene.timeS);
+
     if (scene.bullseyeId != null) {
       const locked =
         scene.aimAngleRad !== null &&
@@ -724,6 +726,55 @@ export class Renderer {
       ctx.fillText(`x${loadedOrbCount}`, badgeX, badgeY + 1);
       ctx.restore();
     }
+  }
+
+  /**
+   * Makes a still shaft feel alive: gold ore twinkles (each block on its own ~2.6s cycle) and TNT
+   * fuses spit tiny sparks. Strokes and small rects only, so it's cheap every frame.
+   */
+  private renderAmbientGlints(
+    ctx: CanvasRenderingContext2D,
+    entities: readonly BlockEntity[],
+    minY: number,
+    maxY: number,
+    timeS: number
+  ): void {
+    ctx.save();
+    for (let i = 0; i < entities.length; i++) {
+      const b = entities[i];
+      if (!b.alive || b.y + b.height < minY || b.y > maxY) continue;
+      if (b.kind === 'ore') {
+        const h = ((b.id * 2654435761) >>> 0) / 4294967296; // stable per-block hash 0..1
+        const phase = (timeS / 2.6 + h) % 1;
+        if (phase > 0.22) continue;
+        const k = Math.sin((phase / 0.22) * Math.PI); // 0 -> 1 -> 0
+        const gx = b.x + b.width * (0.25 + 0.5 * h);
+        const gy = b.y + b.height * (0.25 + 0.3 * ((h * 7) % 1));
+        const r = 4 + 10 * k;
+        ctx.globalAlpha = 0.95 * k;
+        ctx.strokeStyle = '#fffbeb';
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.moveTo(gx - r, gy);
+        ctx.lineTo(gx + r, gy);
+        ctx.moveTo(gx, gy - r);
+        ctx.lineTo(gx, gy + r);
+        ctx.stroke();
+        ctx.fillStyle = '#fef08a';
+        ctx.fillRect(gx - 1.5, gy - 1.5, 3, 3);
+      } else if (b.kind === 'tnt') {
+        const fx = b.x + b.width * 0.5;
+        const fy = b.y + 3;
+        for (let s = 0; s < 3; s++) {
+          const t = (timeS * 3.1 + b.id * 0.71 + s * 0.33) % 1;
+          ctx.globalAlpha = 1 - t;
+          ctx.fillStyle = s === 0 ? '#fde047' : '#fb923c';
+          const dx = Math.sin((b.id + s) * 12.9898 + Math.floor(timeS * 3.1 + s * 0.33) * 4.1) * 7 * t;
+          ctx.fillRect(fx + dx - 1.5, fy - 12 * t - 1.5, 3, 3);
+        }
+      }
+    }
+    ctx.restore();
   }
 
   /**

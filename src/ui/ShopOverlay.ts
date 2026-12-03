@@ -34,6 +34,8 @@ export class ShopOverlay {
   private bodyEl: HTMLElement;
   private bannerEl: HTMLElement;
   private tab: 'upgrades' | 'skins' = 'upgrades';
+  /** New-player focus: only these upgrades are listed and the skins tab is hidden (null = everything). */
+  focusUpgrades: readonly UpgradeId[] | null = null;
   private isOpen = false;
   private resizeObserver: ResizeObserver | null = null;
   private lastProps: {
@@ -129,7 +131,7 @@ export class ShopOverlay {
     callbacks: ShopCallbacks,
     initialTab: 'upgrades' | 'skins' = 'upgrades'
   ): void {
-    this.tab = initialTab;
+    this.tab = this.focusUpgrades ? 'upgrades' : initialTab;
     this.isOpen = true;
     this.lastProps = { save, economy, skins, progression, freeUpgradeCandidate, callbacks };
     this.render(save, economy, skins, progression, freeUpgradeCandidate, callbacks);
@@ -157,7 +159,7 @@ export class ShopOverlay {
         <button class="rm-btn ${this.tab === 'upgrades' ? 'rm-btn-primary' : ''}" data-tab="upgrades">
           <img src="${UI_ICONS.drillDamage}" style="width:18px;height:18px;object-fit:contain;" alt="" /> ${i18n.t('upgrades')}
         </button>
-        <button class="rm-btn ${this.tab === 'skins' ? 'rm-btn-primary' : ''}" data-tab="skins">
+        <button class="rm-btn ${this.tab === 'skins' ? 'rm-btn-primary' : ''}" data-tab="skins"${this.focusUpgrades ? ' style="display:none;"' : ''}>
           <img src="${UI_ICONS.armorySkins}" style="width:18px;height:18px;object-fit:contain;" alt="" /> ${i18n.t('skins')}
         </button>
       </div>
@@ -166,7 +168,8 @@ export class ShopOverlay {
 
     let bodyHtml = '';
     if (this.tab === 'upgrades') {
-      const plaques = UPGRADES.map((spec) => {
+      const listed = this.focusUpgrades ? UPGRADES.filter((u) => this.focusUpgrades!.includes(u.id)) : UPGRADES;
+      const plaques = listed.map((spec) => {
         const level = economy.getLevel(save, spec.id);
         const maxLevel = economy.getMaxLevel(save, spec.id);
         const maxed = economy.isMaxLevel(save, spec.id);
