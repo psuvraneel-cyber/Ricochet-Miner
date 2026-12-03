@@ -23,6 +23,8 @@ export interface ShaftGeneratorOptions {
   ftueCluster?: boolean;
   /** Extra probability band converted to ore in procedural rows (Daily Gold Rush). */
   oreBoost?: number;
+  /** First-session extra vault at this depth (so a new player's first relic draft comes on time). */
+  earlyVaultDepthM?: number;
 }
 
 export class ShaftGenerator {
@@ -106,7 +108,10 @@ export class ShaftGenerator {
       const isVaultRow =
         globalRow > 8 &&
         (Math.floor(depthMeters / VAULT_INTERVAL_METERS) > Math.floor(prevDepth / VAULT_INTERVAL_METERS) ||
-          (depthMeters >= FIRST_VAULT_DEPTH_M && prevDepth < FIRST_VAULT_DEPTH_M));
+          (depthMeters >= FIRST_VAULT_DEPTH_M && prevDepth < FIRST_VAULT_DEPTH_M) ||
+          (this.options.earlyVaultDepthM !== undefined &&
+            depthMeters >= this.options.earlyVaultDepthM &&
+            prevDepth < this.options.earlyVaultDepthM));
 
       if (isVaultRow) {
         const vaultCol = this.rng.int(2, PHYSICS_CONFIG.GRID_COLS - 4);
