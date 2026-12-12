@@ -2238,4 +2238,82 @@ export class AudioEngine {
     osc.start(now);
     osc.stop(now + 0.11);
   }
+
+  playPowerRing(stackCount: number = 1, worldX?: number): void {
+    const s = this.ensureSfxContext();
+    if (!s || !this.playSoundThrottled('powerRing', 75)) return;
+    const { ctx, out } = s;
+    const dest = this.createPannedDest(ctx, out, worldX);
+    const now = ctx.currentTime;
+    const baseStep = Math.min(6, Math.max(0, stackCount - 1));
+    const f1 = PENTATONIC_HZ[baseStep] ?? 523.25;
+    const f2 = PENTATONIC_HZ[Math.min(PENTATONIC_HZ.length - 1, baseStep + 2)] ?? 783.99;
+    [f1, f2].forEach((freq, idx) => {
+      const t = now + idx * 0.04;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, t);
+      osc.frequency.exponentialRampToValueAtTime(freq * 1.03, t + 0.16);
+      gain.gain.setValueAtTime(0.11, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
+      osc.connect(gain).connect(dest);
+      this.registerVoice(ctx, osc, gain, [], 2);
+      osc.start(t);
+      osc.stop(t + 0.2);
+    });
+  }
+
+  playGeodeShatter(worldX?: number): void {
+    const s = this.ensureSfxContext();
+    if (!s || !this.playSoundThrottled('geodeShatter', 90)) return;
+    this.playSample('sfx_break_crystal', { volume: 0.78, rate: 1.15, pitchSpread: 0.06, priority: 2, worldX });
+    const { ctx, out } = s;
+    const dest = this.createPannedDest(ctx, out, worldX);
+    const now = ctx.currentTime;
+    [880, 1174.66, 1567.98].forEach((freq, idx) => {
+      const t = now + idx * 0.03;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, t);
+      gain.gain.setValueAtTime(0.085, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+      osc.connect(gain).connect(dest);
+      this.registerVoice(ctx, osc, gain, [], 2);
+      osc.start(t);
+      osc.stop(t + 0.15);
+    });
+  }
+
+  playBumperNova(worldX?: number): void {
+    const s = this.ensureSfxContext();
+    if (!s || !this.playSoundThrottled('bumperNova', 120)) return;
+    const { ctx, out } = s;
+    const dest = this.createPannedDest(ctx, out, worldX);
+    const now = ctx.currentTime;
+    const sub = ctx.createOscillator();
+    const sGain = ctx.createGain();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(210, now);
+    sub.frequency.exponentialRampToValueAtTime(65, now + 0.22);
+    sGain.gain.setValueAtTime(0.18, now);
+    sGain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+    sub.connect(sGain).connect(out);
+    this.registerVoice(ctx, sub, sGain, [], 2);
+    sub.start(now);
+    sub.stop(now + 0.25);
+
+    const chime = ctx.createOscillator();
+    const cGain = ctx.createGain();
+    chime.type = 'triangle';
+    chime.frequency.setValueAtTime(659.25, now);
+    chime.frequency.exponentialRampToValueAtTime(1318.51, now + 0.16);
+    cGain.gain.setValueAtTime(0.09, now);
+    cGain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+    chime.connect(cGain).connect(dest);
+    this.registerVoice(ctx, chime, cGain, [], 2);
+    chime.start(now);
+    chime.stop(now + 0.19);
+  }
 }

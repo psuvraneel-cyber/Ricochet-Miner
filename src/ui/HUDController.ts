@@ -31,6 +31,8 @@ export class HUDController {
   private topEl: HTMLElement;
   private depthEl: HTMLElement;
   private coinsEl: HTMLElement;
+  private coinsPillEl: HTMLElement | null = null;
+  private lastDisplayedCoins = -1;
   private biomeEl: HTMLElement;
   private crestPillEl: HTMLElement;
   private crestTextEl: HTMLElement;
@@ -77,6 +79,12 @@ export class HUDController {
   private overclockBtn: HTMLButtonElement;
   private overclockStatusEl: HTMLElement;
   private perkStripEl: HTMLElement;
+  private anomalyPillEl: HTMLElement;
+  private frenzyMeterEl: HTMLElement;
+  private frenzyMeterFillEl: HTMLElement;
+  private topStackEl: HTMLElement;
+  private stackClearY = 120;
+  private lastStackSig = '';
   private leaderboardBtn: HTMLButtonElement;
   private userPillEl: HTMLElement;
 
@@ -85,6 +93,7 @@ export class HUDController {
 
     const topStack = document.createElement('div');
     topStack.className = 'rm-hud-stack';
+    this.topStackEl = topStack;
     this.root.appendChild(topStack);
 
     this.topEl = document.createElement('div');
@@ -115,6 +124,21 @@ export class HUDController {
     this.perkStripEl.className = 'rm-perk-strip';
     this.perkStripEl.style.display = 'none';
     topStack.appendChild(this.perkStripEl);
+
+    this.anomalyPillEl = document.createElement('div');
+    this.anomalyPillEl.className = 'rm-anomaly-pill';
+    this.anomalyPillEl.style.display = 'none';
+    topStack.appendChild(this.anomalyPillEl);
+
+    this.frenzyMeterEl = document.createElement('div');
+    this.frenzyMeterEl.className = 'rm-frenzy-meter';
+    this.frenzyMeterEl.style.display = 'none';
+    this.frenzyMeterEl.innerHTML = `
+      <span class="rm-frenzy-meter-lbl">${i18n.t('frenzy_charge')}</span>
+      <span class="rm-frenzy-meter-track"><span class="rm-frenzy-meter-fill" style="width:0%;"></span></span>
+    `;
+    topStack.appendChild(this.frenzyMeterEl);
+    this.frenzyMeterFillEl = this.frenzyMeterEl.querySelector('.rm-frenzy-meter-fill')!;
 
     this.bossRowEl = document.createElement('div');
     this.bossRowEl.className = 'rm-boss-row';
@@ -155,6 +179,7 @@ export class HUDController {
     this.gateHpFillEl = this.gateHpBarEl.querySelector('[data-hud="gate-hp-fill"]')!;
 
     this.coinsEl = this.topEl.querySelector('[data-hud="coins"]')!;
+    this.coinsPillEl = this.coinsEl.closest('.rm-pill');
     this.depthEl = this.topEl.querySelector('[data-hud="depth"]')!;
     this.biomeEl = this.topEl.querySelector('[data-hud="biome"]')!;
     this.crestPillEl = this.topEl.querySelector('[data-hud="crest-pill"]')!;
@@ -318,6 +343,8 @@ export class HUDController {
     set('[data-lbl="magpulse"]', i18n.t('skill_magpulse'));
     set('[data-lbl="overclock"]', i18n.t('skill_overclock'));
     set('[data-lbl="leaderboard"]', i18n.t('leaderboard'));
+    const fLbl = this.frenzyMeterEl.querySelector('.rm-frenzy-meter-lbl');
+    if (fLbl) fLbl.textContent = i18n.t('frenzy_charge');
   }
 
   update(params: {
@@ -357,6 +384,11 @@ export class HUDController {
     supportsLeaderboard?: boolean;
     /** Daily Gold Rush state: null hides the button. */
     goldRush?: { available: boolean; armed: boolean; countdown: string } | null;
+    /** Active Shaft Anomaly badge (shown when a modifier is active on the current shaft). */
+    anomaly?: { name: string; desc: string; color: string } | null;
+    /** 0..1 Frenzy buildup during flight (or null to hide). */
+    frenzyProgress?: number | null;
+    frenzyActive?: boolean;
   }): void {
     this.topEl.style.display = params.isTitle ? 'none' : 'flex';
     this.bossRowEl.style.display = params.isTitle ? 'none' : 'flex';
@@ -387,6 +419,12 @@ export class HUDController {
     }
 
     this.coinsEl.textContent = formatCompact(params.coins);
+    if (this.lastDisplayedCoins >= 0 && params.coins > this.lastDisplayedCoins && this.coinsPillEl) {
+      this.coinsPillEl.classList.remove('rm-coin-bump');
+      void this.coinsPillEl.offsetWidth;
+      this.coinsPillEl.classList.add('rm-coin-bump');
+    }
+    this.lastDisplayedCoins = params.coins;
     this.depthEl.textContent = formatMeters(params.depthMeters);
     this.biomeEl.textContent = params.biomeName;
     if (this.lastMuted !== params.muted) {
@@ -480,6 +518,41 @@ export class HUDController {
     } else {
       this.perkStripEl.style.display = 'none';
     }
+
+    // Active Shaft Anomaly Pill
+    if (!params.isTitle && params.anomaly) {
+      this.anomalyPillEl.style.display = 'inline-flex';
+      this.anomalyPillEl.style.borderColor = params.anomaly.color;
+      this.anomalyPillEl.textContent = `${i18n.t('anomaly_label')}: ${params.anomaly.name} (${params.anomaly.desc})`;
+    } else {
+      this.anomalyPillEl.style.display = 'none';
+    }
+
+    // Frenzy Heat Meter (visible during RUNNING when Frenzy is unlocked)
+    if (!params.isTitle && params.isRunning && typeof params.frenzyProgress === 'number') {
+      this.frenzyMeterEl.style.display = 'inline-flex';
+      const pct = Math.max(0, Math.min(100, Math.round(params.frenzyProgress * 100)));
+      this.frenzyMeterFillEl.style.width = `${pct}%`;
+      this.frenzyMeterEl.classList.toggle('hot', Boolean(params.frenzyActive));
+    } else {
+      this.frenzyMeterEl.style.display = 'none';
+      this.frenzyMeterEl.classList.remove('hot');
+    }
+
+    // Recompute topStack bottom only when visible pills/rows or viewport width change
+    const stackSig = `${params.isTitle}|${params.isRunning}|${Boolean(params.anomaly)}|${typeof params.frenzyProgress === 'number'}|${perks.length > 0}|${Boolean(params.activeGate)}|${Boolean(params.playerName)}|${this.root.clientWidth}`;
+    if (stackSig !== this.lastStackSig) {
+      this.lastStackSig = stackSig;
+      const bottom = this.topStackEl.offsetTop + this.topStackEl.offsetHeight;
+      if (bottom > 0) {
+        this.stackClearY = bottom;
+        this.root.style.setProperty('--rm-stack-bottom', `${bottom}px`);
+      }
+    }
+  }
+
+  getStackClearY(): number {
+    return this.stackClearY;
   }
 
   /** Touch devices get no keyboard hints ([SPACE]/[E] mean nothing on a phone). */

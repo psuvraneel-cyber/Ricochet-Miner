@@ -19,7 +19,7 @@ export interface InputCallbacks {
   onAimStart: () => void;
   onAimUpdate: (angleRad: number | null, canceled: boolean, feedback?: AimFeedback | null) => void;
   onLaunch: (angleRad: number) => void;
-  onActiveMagPulse?: () => void;
+  onActiveMagPulse?: (worldPoint?: { x: number; y: number }) => void;
   onActiveOverclock?: () => void;
   onQuickRelaunch: () => void;
   /** Space/Enter outside aiming & flight (e.g. "Launch Again" on the run summary). Return true if handled. */
@@ -117,7 +117,8 @@ export class InputManager {
     if (this.locked) return;
     if (!this.callbacks.canAim()) {
       if (e.target === this.canvas && this.callbacks.isRunning?.()) {
-        this.callbacks.onActiveMagPulse?.();
+        const pt = this.callbacks.clientToWorld(e.clientX, e.clientY);
+        this.callbacks.onActiveMagPulse?.(pt);
       }
       return;
     }

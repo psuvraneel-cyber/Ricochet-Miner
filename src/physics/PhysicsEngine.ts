@@ -17,6 +17,9 @@ import { SpatialGrid } from './SpatialGrid';
 export interface PhysicsModifiers {
   bladePassive?: BladePassiveId;
   overclockActive?: boolean;
+  frenzyActive?: boolean;
+  gravityMult?: number;
+  tntRadiusMult?: number;
   artifactStacks?: Partial<Record<ArtifactId, number>>;
   relicPotencyMult?: number;
   activeWeakPointCoreIndex?: number | null;
@@ -53,6 +56,9 @@ export interface PhysicsEvents {
   onBlockCrit?: (block: BlockEntity, damage: number) => void;
   onDroneShot?: (x: number, y: number, targetX: number, targetY: number) => void;
   onPassiveProc?: (passive: 'burn' | 'chill' | 'acid' | 'void' | 'gyro', x: number, y: number) => void;
+  onPowerRingHit?: (orb: Orb, ring: BlockEntity) => void;
+  onGeodeShatter?: (geode: BlockEntity, targets: Array<{ x: number; y: number }>) => void;
+  onBumperNova?: (bumper: BlockEntity, radius: number) => void;
   onOrbExpired?: (orb: Orb) => void;
 }
 
@@ -119,6 +125,9 @@ export class PhysicsEngine {
       stallBoostApplied: false,
       portalCooldown: 0,
       bumperBonusGranted: 0,
+      damageMult: 1,
+      ringsPassed: [],
+      bumperHitsInFlight: 0,
       isClone,
       isOverdrive,
       trail: [trailPool[0]],
@@ -144,6 +153,12 @@ export class PhysicsEngine {
       if (!block.alive) continue;
       if (block.hitFlashTimer > 0) {
         block.hitFlashTimer = Math.max(0, block.hitFlashTimer - dt);
+      }
+      if (block.hitPunch && block.hitPunch > 0) {
+        block.hitPunch = Math.max(0, block.hitPunch - dt * 9);
+      }
+      if (block.ringPulseTimer && block.ringPulseTimer > 0) {
+        block.ringPulseTimer = Math.max(0, block.ringPulseTimer - dt);
       }
       if (block.kind === 'boss_shard' && block.vy) {
         block.y += block.vy * dt;
@@ -189,10 +204,12 @@ export class PhysicsEngine {
       }
 
       // Gravity
-      orb.vy += PHYSICS_CONFIG.GRAVITY * dt;
+      orb.vy += PHYSICS_CONFIG.GRAVITY * (modifiers.gravityMult ?? 1) * dt;
       this.normalizeOrbSpeed(orb);
 
-      const speedMult = modifiers.overclockActive ? SKILL_CONFIG.OVERCLOCK_SPEED_MULT : 1;
+      const speedMult =
+        (modifiers.overclockActive ? SKILL_CONFIG.OVERCLOCK_SPEED_MULT : 1) *
+        (modifiers.frenzyActive ? 1.1 : 1);
       const totalDx = orb.vx * speedMult * dt;
       const totalDy = orb.vy * speedMult * dt;
       const dist = Math.hypot(totalDx, totalDy);
@@ -442,6 +459,37 @@ export class PhysicsEngine {
         continue;
       }
 
+      if (block.kind === 'power_ring') {
+        const cx = block.x + block.width * 0.5;
+        const cy = block.y + block.height * 0.5;
+        const minDist = orb.radius + (block.radius || 24);
+        const dx = orb.x - cx;
+        const dy = orb.y - cy;
+        if (
+          dx * dx + dy * dy < minDist * minDist ||
+          this.segmentCircleHit(stepStartX, stepStartY, orb.x, orb.y, cx, cy, minDist)
+        ) {
+          if (!orb.ringsPassed) orb.ringsPassed = [];
+          if (!orb.ringsPassed.includes(block.id)) {
+            orb.ringsPassed.push(block.id);
+            orb.damageMult = Math.min(2.2, (orb.damageMult ?? 1) + 0.25);
+            const curSpeed = Math.hypot(orb.vx, orb.vy);
+            const nextSpeed = Math.min(PHYSICS_CONFIG.MAX_ORB_SPEED, curSpeed * 1.12);
+            if (curSpeed > 1e-4) {
+              orb.vx = (orb.vx / curSpeed) * nextSpeed;
+              orb.vy = (orb.vy / curSpeed) * nextSpeed;
+            }
+            if (orb.ringsPassed.length <= 2) {
+              orb.bouncesLeft = Math.min(orb.maxBounces + 6, orb.bouncesLeft + 1);
+            }
+            block.ringPulseTimer = 0.45;
+            AntiSoftlock.onSoftContact(orb);
+            this.events.onPowerRingHit?.(orb, block);
+          }
+        }
+        continue;
+      }
+
       if (block.kind === 'bumper' || block.kind === 'portal_entry') {
         const cx = block.x + block.width * 0.5;
         const cy = block.y + block.height * 0.5;
@@ -489,6 +537,7 @@ export class PhysicsEngine {
             orb.bouncesLeft = Math.min(orb.maxBounces + 6, orb.bouncesLeft + bonus);
           }
           orb.comboCount++;
+          orb.bumperHitsInFlight = (orb.bumperHitsInFlight ?? 0) + 1;
           if (capApplies) {
             // Early biomes: a bumper is not "progress" and must not reset the stall watchdog
             AntiSoftlock.onSoftContact(orb);
@@ -496,6 +545,33 @@ export class PhysicsEngine {
             // Deep biomes: bumper refunds sustain boss-gate grinding; true idle pinball is
             // ended game-side by the no-damage auto-recall (main.ts AUTO_RECALL_IDLE_S)
             AntiSoftlock.onBlockHit(orb);
+          }
+
+          if (orb.bumperHitsInFlight % 3 === 0) {
+            const novaRadius = 135;
+            const novaDmg = orb.damage * (orb.damageMult ?? 1) * 0.85;
+            this.events.onBumperNova?.(block, novaRadius);
+            for (let j = 0; j < entities.length; j++) {
+              const other = entities[j];
+              if (!other.alive || other.id === block.id || !Number.isFinite(other.hp)) continue;
+              const ox = other.x + other.width * 0.5;
+              const oy = other.y + other.height * 0.5;
+              if (Math.hypot(ox - cx, oy - cy) <= novaRadius + other.width * 0.4) {
+                this.damageBlockDirect(
+                  other,
+                  novaDmg,
+                  entities,
+                  oreValueLevel,
+                  orbSizeLevel,
+                  prestigeLevel,
+                  ascensionTier,
+                  orb.damage,
+                  modifiers,
+                  orb,
+                  true
+                );
+              }
+            }
           }
 
           const coins = Math.round(
@@ -757,10 +833,13 @@ export class PhysicsEngine {
   ): number {
     const potency = modifiers.relicPotencyMult ?? 1;
     const stacks = modifiers.artifactStacks ?? {};
-    let dmg = orb.damage;
+    let dmg = orb.damage * (orb.damageMult ?? 1);
 
     if (modifiers.overclockActive) {
       dmg *= SKILL_CONFIG.OVERCLOCK_DAMAGE_MULT;
+    }
+    if (modifiers.frenzyActive) {
+      dmg *= 1.25;
     }
 
     const rampStacks = stacks.kinetic_ramp ?? 0;
@@ -815,6 +894,9 @@ export class PhysicsEngine {
     modifiers: PhysicsModifiers = {}
   ): void {
     block.hitFlashTimer = 0.045;
+    block.hitPunch = 1;
+    block.hitDirX = -nx;
+    block.hitDirY = Math.abs(nx) > 0.5 ? 0 : 1;
     const potency = modifiers.relicPotencyMult ?? 1;
     const stacks = modifiers.artifactStacks ?? {};
 
@@ -1143,7 +1225,10 @@ export class PhysicsEngine {
     if (isTnt) {
       const cx = block.x + block.width * 0.5;
       const cy = block.y + block.height * 0.5;
-      const radius = calcTntRadiusPx(orbSizeLevel) * (1 + 0.2 * prismStacks * potency);
+      const radius =
+        calcTntRadiusPx(orbSizeLevel) *
+        (1 + 0.2 * prismStacks * potency) *
+        (modifiers.tntRadiusMult ?? 1);
       this.events.onTntExplode?.(cx, cy, radius);
       const tntDmg = baseOrbDamage * TNT_DAMAGE_MULT * prismMult;
 
@@ -1167,6 +1252,42 @@ export class PhysicsEngine {
             sourceOrb
           );
         }
+      }
+    } else if (!suppressSideEffects && block.kind === 'geode') {
+      const cx = block.x + block.width * 0.5;
+      const cy = block.y + block.height * 0.5;
+      const candidates: Array<{ block: BlockEntity; dist: number; tx: number; ty: number }> = [];
+      for (let i = 0; i < entities.length; i++) {
+        const other = entities[i];
+        if (!other.alive || other.id === block.id || !Number.isFinite(other.hp)) continue;
+        const tx = other.x + other.width * 0.5;
+        const ty = other.y + other.height * 0.5;
+        const d = Math.hypot(tx - cx, ty - cy);
+        if (d <= 240) candidates.push({ block: other, dist: d, tx, ty });
+      }
+      candidates.sort((a, b) => a.dist - b.dist);
+      const shards = candidates.slice(0, 4);
+      const boltDmg = baseOrbDamage * (sourceOrb?.damageMult ?? 1) * 0.65;
+      if (shards.length > 0) {
+        this.events.onGeodeShatter?.(
+          block,
+          shards.map((s) => ({ x: s.tx, y: s.ty }))
+        );
+      }
+      for (let i = 0; i < shards.length; i++) {
+        this.damageBlockDirect(
+          shards[i].block,
+          boltDmg,
+          entities,
+          oreValueLevel,
+          orbSizeLevel,
+          prestigeLevel,
+          ascensionTier,
+          baseOrbDamage,
+          modifiers,
+          sourceOrb,
+          true
+        );
       }
     } else if (block.kind === 'laser') {
       const rowY = block.y + block.height * 0.5;
@@ -1223,7 +1344,8 @@ export class PhysicsEngine {
     orbSizeLevel: number,
     prestigeLevel: number,
     ascensionTier: number,
-    modifiers: PhysicsModifiers = {}
+    modifiers: PhysicsModifiers = {},
+    targetPoint?: { x: number; y: number }
   ): Array<{ x: number; y: number; radius: number }> {
     const pulses: Array<{ x: number; y: number; radius: number }> = [];
     for (let i = 0; i < coins.length; i++) {
@@ -1256,7 +1378,7 @@ export class PhysicsEngine {
       if (!orb.alive) continue;
       pulses.push({ x: orb.x, y: orb.y, radius: SKILL_CONFIG.MAG_PULSE_RADIUS_PX });
 
-      // Steer orb toward nearest high-value target (boss_core > vault > tnt > ore > strata)
+      // Steer orb toward tapped target if given, else highest-value nearby target
       let bestTarget: BlockEntity | null = null;
       let bestScore = -1;
       let damagedAny = false;
@@ -1266,12 +1388,14 @@ export class PhysicsEngine {
         const bx = b.x + b.width * 0.5;
         const by = b.y + b.height * 0.5;
         const d = Math.hypot(bx - orb.x, by - orb.y);
-        if (d > 300 || d < 4) continue;
+        if (d > 340 || d < 4) continue;
         const priority =
           b.kind === 'goblin'
             ? 4.5
             : b.kind === 'boss_core'
             ? 4.0
+            : b.kind === 'geode'
+            ? 3.4
             : b.kind === 'tnt'
             ? 3.2
             : b.kind === 'vault'
@@ -1279,7 +1403,13 @@ export class PhysicsEngine {
             : b.kind === 'ore'
             ? 2.0
             : 1.0;
-        const score = priority * (1 / (40 + d));
+        let score = priority * (1 / (40 + d));
+        if (targetPoint) {
+          const tapDist = Math.hypot(bx - targetPoint.x, by - targetPoint.y);
+          if (tapDist <= 185) {
+            score *= 3.2 * (1 / (25 + tapDist)) * 60;
+          }
+        }
         if (score > bestScore) {
           bestScore = score;
           bestTarget = b;
@@ -1434,7 +1564,8 @@ export class PhysicsEngine {
     angleRad: number,
     orbRadius: number,
     entities: readonly BlockEntity[],
-    maxBouncesPreview: number = 2
+    maxBouncesPreview: number = 2,
+    gravityMult: number = 1
   ): {
     dots: Array<{ x: number; y: number }>;
     impactPoint: { x: number; y: number } | null;
@@ -1442,11 +1573,13 @@ export class PhysicsEngine {
     impactBlockId: number | null;
     secondImpactBlockId: number | null;
     bounceStartIdx: number;
+    passedRingIds: number[];
   } {
     let impactPoint: { x: number; y: number } | null = null;
     let secondImpactPoint: { x: number; y: number } | null = null;
     let impactBlockId: number | null = null;
     let secondImpactBlockId: number | null = null;
+    const passedRingSet = new Set<number>();
     let x = startX;
     let y = startY;
     let vx = Math.cos(angleRad) * PHYSICS_CONFIG.LAUNCH_SPEED;
@@ -1472,7 +1605,7 @@ export class PhysicsEngine {
     };
 
     for (let f = 0; f < maxFrames && bounces < maxBouncesPreview; f++) {
-      vy += PHYSICS_CONFIG.GRAVITY * simDt;
+      vy += PHYSICS_CONFIG.GRAVITY * gravityMult * simDt;
       const norm = this.clampVelocity(vx, vy);
       vx = norm.vx;
       vy = norm.vy;
@@ -1534,6 +1667,18 @@ export class PhysicsEngine {
             b.kind === 'boss_shard' ||
             b.kind === 'goblin'
           ) {
+            continue;
+          }
+
+          if (b.kind === 'power_ring') {
+            const bx = b.x + b.width * 0.5;
+            const by = b.y + b.height * 0.5;
+            const minD = orbRadius + (b.radius || 24);
+            const ddx = x - bx;
+            const ddy = y - by;
+            if (ddx * ddx + ddy * ddy < minD * minD || this.segmentCircleHit(prevX, prevY, x, y, bx, by, minD)) {
+              passedRingSet.add(b.id);
+            }
             continue;
           }
 
@@ -1684,6 +1829,7 @@ export class PhysicsEngine {
       impactBlockId,
       secondImpactBlockId,
       bounceStartIdx,
+      passedRingIds: [...passedRingSet],
     };
   }
 }

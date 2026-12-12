@@ -35,7 +35,9 @@ export type EntityKind =
   | 'pickup_magnet'
   | 'pickup_overclock'
   | 'boss_shard'
-  | 'goblin';
+  | 'goblin'
+  | 'power_ring'
+  | 'geode';
 
 export type BladePassiveId =
   | 'precision_cleave'
@@ -181,6 +183,10 @@ export const ENTITY_STATS: Record<
   boss_shard: { hpMult: 0.35, coinMult: 1.5 },
   // Treasure Goblin: caught by any blade touch, pays a jackpot
   goblin: { hpMult: 0.35, coinMult: 40 },
+  // Pass-through Power Ring: supercharges orb damage & speed without spending bounces
+  power_ring: { hpMult: Number.POSITIVE_INFINITY, coinMult: 0.4 },
+  // Crystal Geode: shatters into 4 homing crystal bolts + big ore payout
+  geode: { hpMult: 1.75, coinMult: 5.0 },
 };
 
 /** Treasure Goblin surprise event tuning. */

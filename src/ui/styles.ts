@@ -424,7 +424,7 @@ export function injectGameStyles(): void {
     }
     .rm-chain {
       position: absolute;
-      top: calc(var(--rm-top-offset, 0px) + 100px);
+      top: calc(var(--rm-top-offset, 0px) + 52px);
       left: calc(var(--rm-shaft-x, 0px) + var(--rm-shaft-w, 400px) / 2);
       transform-origin: 50% 50%;
       pointer-events: none;
@@ -432,8 +432,94 @@ export function injectGameStyles(): void {
       font-family: 'Lilita One', 'Fredoka', system-ui, sans-serif;
       font-weight: 900;
       white-space: nowrap;
-      text-shadow: 0 3px 0 #1a1310, 0 0 14px rgba(0, 0, 0, 0.6);
+      text-shadow: 0 3px 0 #1a1310, 0 0 14px rgba(0, 0, 0, 0.75);
       letter-spacing: 0.5px;
+    }
+    @media (max-width: 899px) {
+      .rm-chain {
+        top: max(calc(var(--rm-top-offset, 0px) + 52px), calc(var(--rm-stack-bottom, 120px) + 10px));
+      }
+      .rm-frenzy-pill {
+        top: max(calc(var(--rm-top-offset, 0px) + 150px), calc(var(--rm-stack-bottom, 120px) + 46px));
+      }
+    }
+    .rm-coin-bump {
+      animation: rmCoinBump 0.22s ease-out;
+    }
+    @keyframes rmCoinBump {
+      0% { transform: scale(1); }
+      45% { transform: scale(1.13); border-color: #fde047; }
+      100% { transform: scale(1); }
+    }
+    .rm-anomaly-pill {
+      align-self: flex-start;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: rgba(20, 14, 11, 0.92);
+      border: 2px solid #fb923c;
+      border-radius: 999px;
+      padding: 3px 10px;
+      font-size: 11px;
+      font-weight: 900;
+      color: #fffbeb;
+      text-shadow: 0 1px 0 #120c08;
+      box-shadow: 0 3px 0 #1a1310;
+      pointer-events: none;
+      max-width: calc(100vw - 24px);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .rm-frenzy-meter {
+      align-self: flex-start;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: rgba(20, 14, 11, 0.9);
+      border: 2px solid #4a3728;
+      border-radius: 999px;
+      padding: 3px 9px;
+      font-size: 10px;
+      font-weight: 900;
+      color: #fde68a;
+      pointer-events: none;
+    }
+    .rm-frenzy-meter.hot {
+      border-color: #f97316;
+      color: #fed7aa;
+      box-shadow: 0 0 12px rgba(249, 115, 22, 0.55);
+    }
+    .rm-frenzy-meter-track {
+      width: 66px;
+      height: 7px;
+      background: #1a1310;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .rm-frenzy-meter-fill {
+      display: block;
+      height: 100%;
+      background: linear-gradient(90deg, #f59e0b 0%, #ef4444 100%);
+      transition: width 0.09s linear;
+    }
+    .rm-run-highlights {
+      display: flex;
+      justify-content: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .rm-highlight-pill {
+      background: rgba(15, 11, 9, 0.72);
+      border: 1.5px solid #6b4c30;
+      border-radius: 999px;
+      padding: 3px 9px;
+      font-size: 11px;
+      color: #cbd5e1;
+      font-weight: 700;
+    }
+    .rm-highlight-pill b {
+      color: #fde047;
     }
     .rm-quick-pop {
       animation: rmQuickPop 0.28s ease-out;

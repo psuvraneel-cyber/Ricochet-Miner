@@ -11,6 +11,7 @@ import {
   RETENTION_STRIP_MIN_RUNS,
   SKILL_CONFIG,
   UPGRADES,
+  calcTntRadiusPx,
   firstUpgradeGuide,
   getMuzzlePosition,
   type ArtifactId,
@@ -77,6 +78,7 @@ import { formatCompact } from './utils/format';
 import { AdaptiveResolution } from './core/AdaptiveResolution';
 import { BiomeTheme } from './world/BiomeTheme';
 import type { BlockEntity, CoinDrop, CompanionDroneState, Orb } from './world/Entities';
+import { rollShaftAnomaly, type ShaftAnomalySpec } from './world/ShaftAnomalies';
 import { ShaftGenerator } from './world/ShaftGenerator';
 
 function safeLocalStorage(): StorageLike | null {
@@ -226,7 +228,10 @@ class RicochetMinerApp {
   private targetedBlockId: number | null = null;
   private secondTargetedBlockId: number | null = null;
   private trajectoryBounceIdx = 14;
+  private passedRingIds: number[] = [];
   private aimFeedback: AimFeedback | null = null;
+  private currentAnomaly: ShaftAnomalySpec | null = null;
+  private lastAnnouncedBiomeIdx = 0;
 
   private pendingVolleyOrbs = 0;
   private volleyTimerS = 0;
@@ -564,6 +569,7 @@ class RicochetMinerApp {
         this.trajectorySecondImpact = null;
         this.targetedBlockId = null;
         this.secondTargetedBlockId = null;
+        this.passedRingIds = [];
         this.aimFeedback = null;
         this.persistSave();
       },
@@ -696,6 +702,7 @@ class RicochetMinerApp {
           this.trajectorySecondImpact = null;
           this.targetedBlockId = null;
           this.secondTargetedBlockId = null;
+          this.passedRingIds = [];
           this.trajectoryBounceIdx = PHYSICS_CONFIG.TRAJECTORY_DOTS;
           return;
         }
@@ -714,7 +721,9 @@ class RicochetMinerApp {
           muzzle.y,
           angleRad,
           orbR,
-          this.entities
+          this.entities,
+          2,
+          this.currentAnomaly?.gravityMult ?? 1
         );
         this.trajectoryDots = preview.dots;
         this.trajectoryImpact = preview.impactPoint;
@@ -722,6 +731,7 @@ class RicochetMinerApp {
         this.targetedBlockId = preview.impactBlockId;
         this.secondTargetedBlockId = preview.secondImpactBlockId;
         this.trajectoryBounceIdx = preview.bounceStartIdx;
+        this.passedRingIds = preview.passedRingIds;
       },
       onLaunch: (angleRad) => {
         if (!this.save.ftueDone) {
@@ -730,7 +740,7 @@ class RicochetMinerApp {
         }
         this.launchVolley(this.applyFirstRunAimAssist(angleRad));
       },
-      onActiveMagPulse: () => this.activateMagPulse(),
+      onActiveMagPulse: (pt) => this.activateMagPulse(pt),
       onActiveOverclock: () => this.activateOverclock(),
       onQuickRelaunch: () => {
         if (this.stateMachine.state === 'RUN_SUMMARY') {
@@ -820,7 +830,23 @@ class RicochetMinerApp {
         }
         if (cleaved) {
           this.particles.emitSparks(cx, cy, 10, '#fde047');
+          this.juice.addSlashArc(
+            cx,
+            cy,
+            Math.atan2(orb.vy, orb.vx),
+            Math.max(30, orb.radius * 2.1),
+            '#67e8f9'
+          );
         } else {
+          if (meta?.critFired) {
+            this.juice.addSlashArc(
+              cx,
+              cy,
+              Math.atan2(orb.vy, orb.vx),
+              Math.max(28, orb.radius * 1.9),
+              '#fde047'
+            );
+          }
           this.particles.emitRockShards(cx, cy, 6, block.kind === 'frost' ? '#bae6fd' : '#e2e8f0');
         }
         this.juice.triggerShake(cleaved ? 3.5 : 1.8);
@@ -853,6 +879,10 @@ class RicochetMinerApp {
         this.save.totalCoinsEarned += payout;
         this.save.stats.blocksDestroyed += 1;
         this.retention.recordQuestProgress(this.save, 'blocksDestroyed', 1);
+        // Active combat loop: every block destroyed shaves 0.18s off Mag-Pulse cooldown
+        if (this.magPulseCooldownS > 0) {
+          this.magPulseCooldownS = Math.max(0, this.magPulseCooldownS - 0.18);
+        }
         if (!isTnt) {
           this.audio.playCrunch(this.toSfxMaterial(block), cx);
           const chunkKind: ChunkSpriteKey =
@@ -902,6 +932,7 @@ class RicochetMinerApp {
           this.retention.recordQuestProgress(this.save, 'vaultsBroken', 1);
           this.audio.playFanfare();
           this.juice.triggerHitStop(0.04);
+          this.particles.emitConfetti(cx, cy, 24);
           this.floatingText.spawn(cx, cy - 18, '+1 SHARD!', '#e879f9', 1.25);
           PlatformSDK.happytime();
           // Relics are scarce: one vault draft per shaft (boss gates still draft)
@@ -981,6 +1012,36 @@ class RicochetMinerApp {
       onPassiveProc: (passive, x) => {
         this.audio.playPassiveCue(passive, x);
       },
+      onPowerRingHit: (orb, ring) => {
+        const cx = ring.x + ring.width * 0.5;
+        const cy = ring.y + ring.height * 0.5;
+        this.audio.playPowerRing(orb.ringsPassed?.length ?? 1, cx);
+        this.juice.addShockwave(cx, cy, 56, '#22d3ee');
+        this.particles.emitRingSparks(cx, cy, ring.radius || 24, 14, '#67e8f9');
+        this.floatingText.spawn(cx, cy - 12, i18n.t('power_ring_hit'), '#67e8f9', 1.2);
+      },
+      onGeodeShatter: (geode, targets) => {
+        const cx = geode.x + geode.width * 0.5;
+        const cy = geode.y + geode.height * 0.5;
+        this.audio.playGeodeShatter(cx);
+        this.juice.triggerShake(5.5);
+        this.juice.addShockwave(cx, cy, 76, '#e879f9');
+        this.particles.emitBurst(cx, cy, 18, '#e879f9', 100, 320, 4.5, 0.45, 'spark', true);
+        this.floatingText.spawn(cx, cy - 16, i18n.t('geode_shatter'), '#e879f9', 1.25);
+        for (const t of targets) {
+          this.juice.addCrystalBolt(cx, cy, t.x, t.y, '#e879f9');
+          this.particles.emitSparks(t.x, t.y, 6, '#67e8f9');
+        }
+      },
+      onBumperNova: (bumper, radius) => {
+        const cx = bumper.x + bumper.width * 0.5;
+        const cy = bumper.y + bumper.height * 0.5;
+        this.audio.playBumperNova(cx);
+        this.juice.triggerShake(5.5);
+        this.juice.addShockwave(cx, cy, radius, '#22d3ee');
+        this.particles.emitRingSparks(cx, cy, 20, 16, '#22d3ee');
+        this.floatingText.spawn(cx, cy - 34, i18n.t('bumper_nova'), '#22d3ee', 1.25);
+      },
       onOrbExpired: () => {
         this.audio.playOrbExpired();
       },
@@ -995,7 +1056,7 @@ class RicochetMinerApp {
         this.runCoins += bumperPayout;
         this.save.coins += bumperPayout;
         this.save.totalCoinsEarned += bumperPayout;
-        this.floatingText.spawn(cx, cy - 10, '+2 BOUNCE', '#22d3ee', 1.1);
+        this.floatingText.spawn(cx, cy + 14, '+2 BOUNCE', '#22d3ee', 1.1);
         this.particles.emitSparks(cx, cy, 10, '#e879f9');
       },
       onLaserFire: (rowY) => {
@@ -1110,7 +1171,11 @@ class RicochetMinerApp {
     const layout = this.viewport.getLayout();
     const sx = layout.shaftX + lead.x * layout.scale;
     const sy = layout.topOffsetPx + (lead.y - this.cameraY) * layout.scale;
-    this.hud.updateSlamPrompt(true, sx, Math.min(layout.cssHeight - 120, Math.max(layout.topOffsetPx + 40, sy)));
+    // Keep slam prompt safely below the upper chain counter lane & top HUD stack on mobile
+    const minY = layout.isPortrait
+      ? Math.max(layout.topOffsetPx + 140, this.hud.getStackClearY() + 44)
+      : layout.topOffsetPx + 140;
+    this.hud.updateSlamPrompt(true, sx, Math.min(layout.cssHeight - 130, Math.max(minY, sy + 18)));
   }
 
   /** 0..1 visual blade power from the Drill Damage level (Lv1 = 0, Lv20+ = 1). */
@@ -1291,6 +1356,7 @@ class RicochetMinerApp {
     this.juice.triggerZoomPunch(0.04);
     this.floatingText.spawn(cx, cy - 26, `${i18n.t('goblin_jackpot')} +${formatCompact(payout)}`, '#fde047', 1.5);
     this.spawnCoinShower(cx, cy, 18);
+    this.particles.emitConfetti(cx, cy, 26);
     this.particles.emitBurst(cx, cy, 24, '#fde047', 80, 320, 5, 0.6);
     PlatformSDK.happytime();
   }
@@ -1584,13 +1650,16 @@ class RicochetMinerApp {
     return {
       bladePassive: skin.passiveId,
       overclockActive: this.overclockTimerS > 0,
+      frenzyActive: this.frenzyTimerS > 0,
+      gravityMult: this.currentAnomaly?.gravityMult ?? 1,
+      tntRadiusMult: this.currentAnomaly?.tntRadiusMult ?? 1,
       artifactStacks: this.artifacts.getAllStacks(),
       relicPotencyMult: this.economy.getRelicPotencyMult(this.save),
       activeWeakPointCoreIndex: this.activeWeakPointCoreIndex,
     };
   }
 
-  private activateMagPulse(): void {
+  private activateMagPulse(targetPoint?: { x: number; y: number }): void {
     if (this.stateMachine.state !== 'RUNNING') return;
     if (this.magPulseCooldownS > 0) {
       this.audio.playError();
@@ -1608,8 +1677,18 @@ class RicochetMinerApp {
       this.save.upgrades.orbsize,
       this.save.prestigeLevel,
       this.save.ascensionTier,
-      this.getPhysicsModifiers()
+      this.getPhysicsModifiers(),
+      targetPoint
     );
+    if (targetPoint) {
+      this.magPulseShockwaves.push({
+        x: targetPoint.x,
+        y: targetPoint.y,
+        radius: 14,
+        maxRadius: 72,
+        alpha: 0.9,
+      });
+    }
     for (const p of pulses) {
       this.magPulseShockwaves.push({
         x: p.x,
@@ -1686,6 +1765,19 @@ class RicochetMinerApp {
     }
     const firstRun = this.save.runsCompleted === 0;
     const goldRush = this.goldRushArmed;
+    const runSeed = goldRush
+      ? this.retention.goldRushSeed(PlatformSDK.getServerTimeMs())
+      : firstRun
+      ? undefined
+      : shaftSeedForRun(this.save.runsCompleted);
+    const introStage = goldRush ? undefined : this.firstSession.introStage(this.save.runsCompleted);
+    this.currentAnomaly =
+      introStage === undefined
+        ? rollShaftAnomaly(this.save.runsCompleted, runSeed, goldRush)
+        : null;
+    this.passedRingIds = [];
+    this.lastAnnouncedBiomeIdx = this.progression.getSelectedBiome(this.save).index;
+
     this.generator.reset({
       baseRowOffset: this.progression.getBaseRowOffset(this.save),
       luckLevel: this.save.upgrades.luck,
@@ -1694,15 +1786,16 @@ class RicochetMinerApp {
       ascensionTier: this.save.ascensionTier,
       // Fresh layout every run (was a constant seed: every Quarry run was identical);
       // the hand-built TNT starter cluster only appears on the very first run.
-      seed: goldRush
-        ? this.retention.goldRushSeed(PlatformSDK.getServerTimeMs())
-        : firstRun
-        ? undefined
-        : shaftSeedForRun(this.save.runsCompleted),
+      seed: runSeed,
       ftueCluster: firstRun && !goldRush,
-      oreBoost: goldRush ? RETENTION_CONFIG.GOLD_RUSH_ORE_BOOST : 0,
+      oreBoost: (goldRush ? RETENTION_CONFIG.GOLD_RUSH_ORE_BOOST : 0) + (this.currentAnomaly?.oreBoost ?? 0),
+      tntBonus: this.currentAnomaly?.tntBonus ?? 0,
+      bumperBonus: this.currentAnomaly?.bumperBonus ?? 0,
+      splitterBonus: this.currentAnomaly?.splitterBonus ?? 0,
+      ringBonus: this.currentAnomaly?.ringBonus ?? 0,
+      geodeBonus: this.currentAnomaly?.geodeBonus ?? 0,
       earlyVaultDepthM: this.firstSession.earlyVaultDepthM(this.save.runsCompleted, this.save.stats.vaultsBroken),
-      introStage: goldRush ? undefined : this.firstSession.introStage(this.save.runsCompleted),
+      introStage,
       noOverclockPickups: this.inFocus(),
     });
     this.generator.ensureChunksUpToRow(24, this.entities);
@@ -1747,6 +1840,7 @@ class RicochetMinerApp {
     const color = bank ? '#fde047' : '#67e8f9';
     this.floatingText.spawn(cx, cy - 30, `${i18n.t(bank ? 'bank_shot' : 'bullseye')} +${formatCompact(coins)}`, color, 1.6);
     this.spawnCoinShower(cx, cy, bank ? 22 : 12);
+    this.particles.emitConfetti(cx, cy, bank ? 26 : 16);
     this.particles.emitBurst(cx, cy, bank ? 28 : 16, color, 80, 320, 5, 0.6);
     if (bank) PlatformSDK.happytime();
     // Teach the bank shot right after the first bullseye
@@ -1889,7 +1983,7 @@ class RicochetMinerApp {
     this.turretRecoil = 1;
     const baseR = this.economy.getEffectiveOrbRadius(this.save);
     const radius = this.isOverdriveRun ? baseR * 1.4 : baseR;
-    const bounces = this.economy.getEffectiveMaxBounces(this.save);
+    const bounces = this.economy.getEffectiveMaxBounces(this.save) + (this.currentAnomaly?.bonusBounces ?? 0);
     const damage = this.economy.getEffectiveDrillDamage(this.save) * (this.isOverdriveRun ? 1.5 : 1);
     const muzzle = getMuzzlePosition(
       PHYSICS_CONFIG.SHAFT_WIDTH * 0.5,
@@ -2127,6 +2221,18 @@ class RicochetMinerApp {
       const orbDepth = baseDepth + (lowestY / PHYSICS_CONFIG.TILE_SIZE) * PHYSICS_CONFIG.METERS_PER_ROW;
       if (orbDepth > this.runMaxDepthM) {
         this.runMaxDepthM = orbDepth;
+        const liveBiome = BiomeTheme.getBiomeAtDepth(orbDepth);
+        if (liveBiome.index > this.lastAnnouncedBiomeIdx && liveBiome.index <= this.save.unlockedBiomeIndex) {
+          this.lastAnnouncedBiomeIdx = liveBiome.index;
+          this.audio.playBiomeUnlock();
+          this.hud.showToast(
+            i18n
+              .t('entering_biome_fmt')
+              .replace('{biome}', i18n.t(liveBiome.nameKey as TranslationKey))
+              .replace('{mult}', String(liveBiome.coinMultiplier)),
+            2400
+          );
+        }
       }
       if (orbDepth > this.save.maxDepthMeters) {
         const remaining = this.firstSession.isActive()
@@ -2311,6 +2417,11 @@ class RicochetMinerApp {
         onOpenShop: () => this.openShop(),
         nextGoal: computeNextGoal(this.save, this.economy),
         retention: this.buildRetentionLines(),
+        highlights: {
+          blocksSmashed: this.runBlocksSmashed,
+          maxCombo: this.runMaxCombo,
+          tntCount: this.runTntCount,
+        },
         quick: {
           getChips: () => pickQuickUpgrades(this.save, this.economy, 3, this.focusUpgrades()),
           onBuy: (id) => this.quickBuy(id),
@@ -2826,6 +2937,24 @@ class RicochetMinerApp {
               countdown: formatCountdown(msUntilNextUtcDay(PlatformSDK.getServerTimeMs())),
             }
           : null,
+      anomaly: this.currentAnomaly
+        ? {
+            name: i18n.t(this.currentAnomaly.nameKey),
+            desc: i18n.t(this.currentAnomaly.descKey),
+            color: this.currentAnomaly.accentColor,
+          }
+        : null,
+      frenzyProgress:
+        !this.inFocus() && this.stateMachine.state === 'RUNNING'
+          ? this.frenzyTimerS > 0
+            ? this.frenzyTimerS / FRENZY_MAX_S
+            : Math.min(
+                1,
+                this.frenzyHitTimes.length /
+                  Math.max(1, FRENZY_BASE_HITS + FRENZY_HITS_PER_BLADE * this.economy.getEffectiveMultiOrbCount(this.save))
+              )
+          : null,
+      frenzyActive: this.frenzyTimerS > 0,
     });
 
     this.updateSlamCoach();
@@ -2833,6 +2962,20 @@ class RicochetMinerApp {
     this.updateFrenzyOverlay();
     this.updateChainCounter(rawDt);
     this.checkDroneAnnouncement();
+
+    const equippedSkin = this.skins.getEquippedSkin(this.save);
+    const cleaveRatio =
+      (PHYSICS_CONFIG.CLEAVE_RATIO / (this.overclockTimerS > 0 ? SKILL_CONFIG.OVERCLOCK_CLEAVE_BONUS : 1)) *
+      (equippedSkin.passiveId === 'precision_cleave' ? 0.85 : 1);
+    const previewDmg =
+      this.economy.getEffectiveDrillDamage(this.save) *
+      (this.overclockTimerS > 0 ? SKILL_CONFIG.OVERCLOCK_DAMAGE_MULT : 1) *
+      (this.frenzyTimerS > 0 ? 1.25 : 1) *
+      (this.isOverdriveRun ? 1.5 : 1);
+    const tntBlastRadiusPx =
+      calcTntRadiusPx(this.save.upgrades.orbsize) *
+      (1 + 0.2 * this.artifacts.getStack('prism_multiply') * this.economy.getRelicPotencyMult(this.save)) *
+      (this.currentAnomaly?.tntRadiusMult ?? 1);
 
     this.renderer.render(this.viewport.getLayout(), {
       bladePower: this.getBladePower(),
@@ -2847,6 +2990,11 @@ class RicochetMinerApp {
       turretRecoil: this.turretRecoil,
       heavyTurret: this.save.upgrades.damage > 5,
       overclockTimer: this.overclockTimerS,
+      frenzyActive: this.frenzyTimerS > 0,
+      effectiveOrbDamage: previewDmg,
+      cleaveRatio,
+      tntBlastRadiusPx,
+      passedRingIds: this.passedRingIds,
       magPulseShockwaves: this.magPulseShockwaves,
       lightningArcs: this.lightningArcs,
       drone: this.economy.isDroneUnlocked(this.save) ? { ...this.drone, active: true } : null,

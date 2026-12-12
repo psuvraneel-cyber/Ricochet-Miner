@@ -23,6 +23,14 @@ export interface ShaftGeneratorOptions {
   ftueCluster?: boolean;
   /** Extra probability band converted to ore in procedural rows (Daily Gold Rush). */
   oreBoost?: number;
+  /** Anomaly spawn bonuses (only applied after onboarding). */
+  tntBonus?: number;
+  bumperBonus?: number;
+  splitterBonus?: number;
+  ringBonus?: number;
+  geodeBonus?: number;
+  /** Toggle curated setpiece chambers (default true when introStage is undefined). */
+  enableSetpieces?: boolean;
   /** First-session extra vault at this depth (so a new player's first relic draft comes on time). */
   earlyVaultDepthM?: number;
   /**
@@ -41,6 +49,7 @@ export class ShaftGenerator {
   private options: ShaftGeneratorOptions;
   private spawnedBossGates = new Set<number>();
   private lastPickupRow = -10;
+  private lastRingRow = -10;
 
   constructor(options: ShaftGeneratorOptions) {
     this.options = options;
@@ -55,6 +64,8 @@ export class ShaftGenerator {
     this.nextEntityId = 1;
     this.generatedChunks.clear();
     this.spawnedBossGates.clear();
+    this.lastPickupRow = -10;
+    this.lastRingRow = -10;
     this.options = options;
     this.rng = new SeededRNG(options.seed ?? 0x5249434f);
   }
@@ -69,10 +80,40 @@ export class ShaftGenerator {
     }
   }
 
+  private isBossOrVaultRow(row: number): boolean {
+    const globalRow = this.options.baseRowOffset + row;
+    const depthMeters = globalRow * PHYSICS_CONFIG.METERS_PER_ROW;
+    const activeGateBiomeIdx = this.options.unlockedBiomeIndex;
+    const nextBiome = BIOMES[activeGateBiomeIdx + 1];
+    const gateDepthM = nextBiome
+      ? nextBiome.startDepthM
+      : activeGateBiomeIdx === ASCENSION_CONFIG.FINAL_BIOME_INDEX
+      ? ASCENSION_CONFIG.FINAL_GATE_DEPTH_M
+      : null;
+    if (
+      gateDepthM !== null &&
+      depthMeters >= gateDepthM &&
+      depthMeters < gateDepthM + PHYSICS_CONFIG.METERS_PER_ROW
+    ) {
+      return true;
+    }
+    const prevDepth = (globalRow - 1) * PHYSICS_CONFIG.METERS_PER_ROW;
+    return (
+      globalRow > 8 &&
+      (Math.floor(depthMeters / VAULT_INTERVAL_METERS) > Math.floor(prevDepth / VAULT_INTERVAL_METERS) ||
+        (depthMeters >= FIRST_VAULT_DEPTH_M && prevDepth < FIRST_VAULT_DEPTH_M) ||
+        (this.options.earlyVaultDepthM !== undefined &&
+          depthMeters >= this.options.earlyVaultDepthM &&
+          prevDepth < this.options.earlyVaultDepthM))
+    );
+  }
+
   private generateChunk(chunkIndex: number, entities: BlockEntity[]): void {
     const startRow = chunkIndex * PHYSICS_CONFIG.CHUNK_ROWS;
     const endRow = startRow + PHYSICS_CONFIG.CHUNK_ROWS - 1;
-    const { tntChance, bumperChance } = calcLuckWeights(this.options.luckLevel);
+    const baseLuck = calcLuckWeights(this.options.luckLevel);
+    const tntChance = baseLuck.tntChance + (this.options.tntBonus ?? 0);
+    const bumperChance = baseLuck.bumperChance + (this.options.bumperBonus ?? 0);
     const stage = this.options.introStage;
 
     // Reserve top 3 rows of chunk 0 for launcher clearance, and keep Row 3 completely empty on Run 1 FTUE
@@ -80,8 +121,33 @@ export class ShaftGenerator {
     const isFirstRunFtueChunk = ftue && chunkIndex === 0 && this.options.baseRowOffset === 0;
     const firstPlayableRow = chunkIndex === 0 ? (isFirstRunFtueChunk ? 4 : 3) : startRow;
 
+    // Optional curated micro-setpiece in chunks >= 1 (post-FTUE, avoiding boss/vault rows)
+    const setpieceRows = new Set<number>();
+    if (
+      chunkIndex >= 1 &&
+      stage === undefined &&
+      this.options.enableSetpieces !== false &&
+      this.rng.next() < 0.62
+    ) {
+      const candidateStart = startRow + 3;
+      if (
+        candidateStart + 2 <= endRow &&
+        !this.isBossOrVaultRow(candidateStart) &&
+        !this.isBossOrVaultRow(candidateStart + 1) &&
+        !this.isBossOrVaultRow(candidateStart + 2)
+      ) {
+        const gRow = this.options.baseRowOffset + candidateStart;
+        const setBiome = this.getBiomeForRow(gRow);
+        this.spawnCuratedSetpiece(candidateStart, setBiome.index, entities);
+        setpieceRows.add(candidateStart);
+        setpieceRows.add(candidateStart + 1);
+        setpieceRows.add(candidateStart + 2);
+      }
+    }
+
     for (let row = firstPlayableRow; row <= endRow; row++) {
       if (isFirstRunFtueChunk && row <= 3) continue;
+      if (setpieceRows.has(row)) continue;
       const globalRow = this.options.baseRowOffset + row;
       const depthMeters = globalRow * PHYSICS_CONFIG.METERS_PER_ROW;
       const biome = this.getBiomeForRow(globalRow);
@@ -137,9 +203,22 @@ export class ShaftGenerator {
       const rowDensity = Math.min(0.72, 0.48 + biome.index * 0.04);
       let spawnedPortalInRow = false;
       let spawnedPickupInRow = false;
+      let spawnedRingInRow = false;
 
       for (let col = 0; col < PHYSICS_CONFIG.GRID_COLS; col++) {
         if (this.rng.next() > rowDensity) {
+          if (
+            stage === undefined &&
+            row >= 9 &&
+            !spawnedRingInRow &&
+            row - this.lastRingRow >= 7 &&
+            this.rng.next() < 0.14 + (this.options.ringBonus ?? 0)
+          ) {
+            spawnedRingInRow = true;
+            this.lastRingRow = row;
+            entities.push(this.createBlock('power_ring', col, row, depthMeters, biome.index));
+            continue;
+          }
           if (
             row >= 7 &&
             !spawnedPickupInRow &&
@@ -161,24 +240,28 @@ export class ShaftGenerator {
 
         const roll = this.rng.next();
         let kind: EntityKind = 'strata';
+        const splitterBand = 0.06 + (this.options.splitterBonus ?? 0);
+        const geodeBand = stage === undefined ? 0.042 + (this.options.geodeBonus ?? 0) : 0;
 
         if (roll < tntChance) {
           kind = 'tnt';
         } else if (roll < tntChance + bumperChance) {
           kind = 'bumper';
-        } else if (biome.index >= 1 && roll < tntChance + bumperChance + 0.06) {
+        } else if (biome.index >= 1 && roll < tntChance + bumperChance + splitterBand) {
           kind = 'splitter';
-        } else if (biome.index >= 2 && roll < tntChance + bumperChance + 0.11) {
+        } else if (biome.index >= 2 && roll < tntChance + bumperChance + splitterBand + 0.05) {
           kind = 'laser';
-        } else if (biome.index >= 3 && roll < tntChance + bumperChance + 0.18) {
+        } else if (biome.index >= 3 && roll < tntChance + bumperChance + splitterBand + 0.12) {
           kind = 'frost';
-        } else if (biome.index >= 4 && !spawnedPortalInRow && roll < tntChance + bumperChance + 0.22) {
+        } else if (biome.index >= 4 && !spawnedPortalInRow && roll < tntChance + bumperChance + splitterBand + 0.16) {
           spawnedPortalInRow = true;
           this.spawnPortalPair(col, row, depthMeters, biome.index, entities);
           continue;
-        } else if (roll < tntChance + bumperChance + 0.36 + (this.options.oreBoost ?? 0)) {
+        } else if (roll < tntChance + bumperChance + splitterBand + 0.31 + (this.options.oreBoost ?? 0)) {
           kind = 'ore';
-        } else if (depthMeters >= 60 && roll < tntChance + bumperChance + 0.54) {
+        } else if (geodeBand > 0 && roll < tntChance + bumperChance + splitterBand + 0.31 + (this.options.oreBoost ?? 0) + geodeBand) {
+          kind = 'geode';
+        } else if (depthMeters >= 60 && roll < tntChance + bumperChance + splitterBand + 0.50) {
           kind = 'granite';
         } else {
           kind = 'strata';
@@ -190,6 +273,82 @@ export class ShaftGenerator {
         }
         entities.push(this.createBlock(kind, col, row, depthMeters, biome.index));
       }
+    }
+  }
+
+  /**
+   * Handcrafted 3-row pinball/mining encounters that break up random noise with readable,
+   * bank-shot-rewarding puzzles (Gold Seams, Powder Keg Pockets, Pinball Funnels, Prism Chambers).
+   */
+  private spawnCuratedSetpiece(startRow: number, biomeIndex: number, entities: BlockEntity[]): void {
+    const maxKind = biomeIndex >= 2 ? 5 : biomeIndex >= 1 ? 4 : 3;
+    const choice = this.rng.int(0, maxKind - 1);
+    const center = this.rng.int(3, 5);
+    const depthAt = (r: number) => (this.options.baseRowOffset + r) * PHYSICS_CONFIG.METERS_PER_ROW;
+    const put = (kind: EntityKind, col: number, row: number) => {
+      if (col < 0 || col >= PHYSICS_CONFIG.GRID_COLS) return;
+      entities.push(this.createBlock(kind, col, row, depthAt(row), biomeIndex));
+    };
+
+    if (choice === 0) {
+      // Powder Keg Pocket: protective outer blocks with a central TNT + Geode + Ore blast room
+      put('strata', center - 2, startRow);
+      put('ore', center - 1, startRow);
+      put('ore', center + 1, startRow);
+      put('strata', center + 2, startRow);
+
+      put('ore', center - 2, startRow + 1);
+      put('tnt', center - 1, startRow + 1);
+      put('geode', center, startRow + 1);
+      put('tnt', center + 1, startRow + 1);
+      put('ore', center + 2, startRow + 1);
+
+      put('bumper', center - 2, startRow + 2);
+      put('ore', center, startRow + 2);
+      put('bumper', center + 2, startRow + 2);
+    } else if (choice === 1) {
+      // Pinball Funnel: Power Ring above twin bumpers guarding an ore/geode diamond
+      put('power_ring', center, startRow);
+      put('ore', center - 2, startRow);
+      put('ore', center + 2, startRow);
+
+      put('bumper', center - 1, startRow + 1);
+      put('geode', center, startRow + 1);
+      put('bumper', center + 1, startRow + 1);
+
+      put('ore', center - 2, startRow + 2);
+      put('tnt', center, startRow + 2);
+      put('ore', center + 2, startRow + 2);
+    } else if (choice === 2) {
+      // Diagonal Gold Mineral Seam inviting a satisfying angled cleave
+      const dir = this.rng.next() < 0.5 ? 1 : -1;
+      const startCol = dir > 0 ? 1 : 7;
+      for (let i = 0; i < 3; i++) {
+        const r = startRow + i;
+        const c = clampCol(startCol + dir * i * 2);
+        put(i === 1 ? 'geode' : 'ore', c, r);
+        put('ore', clampCol(c + dir), r);
+        put('strata', clampCol(c - dir * 2), r);
+      }
+    } else if (choice === 3) {
+      // Crystal Prism Sanctuary (Biome 1+)
+      put('power_ring', center, startRow);
+      put('ore', center - 1, startRow + 1);
+      put('splitter', center, startRow + 1);
+      put('ore', center + 1, startRow + 1);
+      put('tnt', center - 2, startRow + 2);
+      put('ore', center, startRow + 2);
+      put('tnt', center + 2, startRow + 2);
+    } else {
+      // Laser Crossfire Row (Biome 2+)
+      put('ore', center - 3, startRow);
+      put('tnt', center - 1, startRow);
+      put('laser', center, startRow);
+      put('ore', center + 2, startRow);
+      put('geode', center - 2, startRow + 1);
+      put('bumper', center + 1, startRow + 1);
+      put('ore', center - 1, startRow + 2);
+      put('tnt', center + 2, startRow + 2);
     }
   }
 
@@ -312,6 +471,8 @@ export class ShaftGenerator {
       radius:
         kind === 'bumper'
           ? 22
+          : kind === 'power_ring'
+          ? 24
           : kind === 'portal_entry' || kind === 'portal_exit'
           ? 20
           : kind === 'pickup_split' || kind === 'pickup_magnet' || kind === 'pickup_overclock'
