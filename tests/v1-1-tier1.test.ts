@@ -39,7 +39,7 @@ afterEach(() => {
   (globalThis as { document?: unknown }).document = originalDocument;
 });
 
-function setupInput(mode: 'direct' | 'slingshot') {
+function setupInput(mode: 'direct' | 'slingshot', tapFireGuarded = false) {
   const win = makeTarget();
   (globalThis as { window?: unknown }).window = win;
   const canvas = Object.assign(makeTarget(), {
@@ -53,6 +53,7 @@ function setupInput(mode: 'direct' | 'slingshot') {
   const callbacks: InputCallbacks = {
     canAim: () => true,
     isRunning: () => false,
+    isTapFireGuarded: () => tapFireGuarded,
     getAimMode: () => mode,
     getLauncherPos: () => ({ x: PHYSICS_CONFIG.SHAFT_WIDTH * 0.5, y: PHYSICS_CONFIG.LAUNCHER_Y }),
     clientToWorld: (cx, cy) => ({ x: cx, y: cy }), // 1:1 screen == world for the test
@@ -102,6 +103,37 @@ describe('v1.1 Tier 1 — touch-to-aim input', () => {
     win.dispatch('pointermove', ptr(270, 380));
     win.dispatch('pointerup', ptr(270, 380));
     expect(launches).toHaveLength(1);
+  });
+
+  it('guards against accidental quick brush-taps in direct mode post-FTUE while allowing intentional holds/drags', () => {
+    let nowMs = 1000;
+    const spy = vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+    const { canvas, win, launches, ptr } = setupInput('direct', true);
+
+    // Quick motionless tap (<10px, <110ms) cancels cleanly post-FTUE
+    canvas.dispatch('pointerdown', ptr(300, 420));
+    nowMs += 40;
+    win.dispatch('pointerup', ptr(302, 421));
+    expect(launches).toHaveLength(0);
+
+    // Intentional hold (>= 110ms) launches cleanly
+    canvas.dispatch('pointerdown', ptr(300, 420));
+    nowMs += 130;
+    win.dispatch('pointerup', ptr(300, 420));
+    expect(launches).toHaveLength(1);
+
+    // Intentional drag + final-frame thumb slip reverts to pre-slip aim within 35-75ms window
+    canvas.dispatch('pointerdown', ptr(270, 360));
+    nowMs += 50;
+    win.dispatch('pointermove', ptr(360, 400));
+    nowMs += 45; // stable sample is 45ms ago
+    win.dispatch('pointermove', ptr(470, 400)); // sudden 110px lift-off slip
+    win.dispatch('pointerup', ptr(470, 400));
+    expect(launches).toHaveLength(2);
+    const intendedAngle = Math.atan2(400 - 72, 360 - 270);
+    expect(launches[1]).toBeCloseTo(intendedAngle, 2);
+
+    spy.mockRestore();
   });
 });
 

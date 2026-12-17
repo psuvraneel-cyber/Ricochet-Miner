@@ -1,8 +1,18 @@
-import { SKINS, UPGRADES, type UpgradeId } from '../config/gameConfig';
+import {
+  SKINS,
+  UPGRADES,
+  calcDrillDamage,
+  calcMaxBounces,
+  calcMultiOrbCount,
+  calcOreValueMultiplier,
+  getAscensionCoinMultiplier,
+  type UpgradeId,
+} from '../config/gameConfig';
 import { i18n, type TranslationKey } from '../i18n/translations';
 import { sharedSpriteAtlas } from '../rendering/SpriteAtlas';
 import { PlatformSDK } from '../sdk/PlatformSDK';
 import type { SaveData } from '../sdk/SaveManager';
+import type { RigBuildSummary } from '../systems/BuildSummary';
 import type { EconomySystem } from '../systems/EconomySystem';
 import type { ProgressionSystem } from '../systems/ProgressionSystem';
 import type { SkinSystem } from '../systems/SkinSystem';
@@ -15,10 +25,19 @@ import { UI_ICONS, UPGRADE_ICON_URLS } from './uiAssets';
 export interface ShopCallbacks {
   onBuyUpgrade: (id: UpgradeId) => void;
   onFreeUpgradeAd: (id: UpgradeId) => void;
+  canOfferFreeShards?: boolean;
+  onFreeShardsAd?: () => void;
   onEquipSkin: (skinId: string) => void;
   onUnlockSkinCoins: (skinId: string) => void;
   onUnlockSkinAd: (skinId: string) => void;
+  onUnlockSkinShards?: (skinId: string) => void;
+  getBuildSummary?: () => RigBuildSummary;
   onPrestige: () => void;
+  removeAds?: {
+    visible: boolean;
+    priceString: string;
+    onPurchase: () => Promise<void>;
+  };
   onClose: () => void;
 }
 
@@ -51,6 +70,15 @@ export class ShopOverlay {
     this.backdrop = document.createElement('div');
     this.backdrop.className = 'rm-modal-backdrop';
     this.backdrop.style.display = 'none';
+    this.backdrop.setAttribute('role', 'dialog');
+    this.backdrop.setAttribute('aria-modal', 'true');
+    this.backdrop.addEventListener('click', (e) => {
+      if (e.target === this.backdrop && this.isOpen) {
+        const closeCb = this.lastProps?.callbacks.onClose;
+        this.close();
+        closeCb?.();
+      }
+    });
     this.backdrop.innerHTML = `
       <div class="arcade-modal-shell">
         <div class="rm-modal-header" data-shop="header"></div>
@@ -83,6 +111,16 @@ export class ShopOverlay {
 
   private evaluateBannerViewportFit(): void {
     if (!this.isOpen) return;
+
+    if (typeof __PLATFORM__ !== 'undefined' && __PLATFORM__ === 'android') {
+      // Native AdMob banner lives cleanly in the dedicated bezel outside #app; avoid empty spacer inside modal
+      this.bannerEl.classList.add('suppressed');
+      this.bannerEl.style.height = '0px';
+      this.bannerEl.style.visibility = 'hidden';
+      PlatformSDK.requestBanner(BANNER_CONTAINER_ID);
+      return;
+    }
+
     if (!PlatformSDK.canShowBanners()) {
       this.suppressBanner();
       return;
@@ -148,6 +186,7 @@ export class ShopOverlay {
     callbacks: ShopCallbacks
   ): void {
     if (!this.isOpen) return;
+    const prevScroll = this.bodyEl.querySelector('.rm-scroll-area')?.scrollTop ?? 0;
     this.lastProps = { save, economy, skins, progression, freeUpgradeCandidate, callbacks };
 
     const prestigeBtn = progression.canPrestige(save)
@@ -155,15 +194,48 @@ export class ShopOverlay {
       : '';
 
     this.headerEl.innerHTML = `
-      <div style="display:flex;gap:6px;">
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;">
         <button class="rm-btn ${this.tab === 'upgrades' ? 'rm-btn-primary' : ''}" data-tab="upgrades">
           <img src="${UI_ICONS.drillDamage}" style="width:18px;height:18px;object-fit:contain;" alt="" /> ${i18n.t('upgrades')}
         </button>
         <button class="rm-btn ${this.tab === 'skins' ? 'rm-btn-primary' : ''}" data-tab="skins"${this.focusUpgrades ? ' style="display:none;"' : ''}>
           <img src="${UI_ICONS.armorySkins}" style="width:18px;height:18px;object-fit:contain;" alt="" /> ${i18n.t('skins')}
         </button>
+        <span class="rm-wallet-bar">
+          <span class="rm-wallet-chip">${svgIcon('coin')} ${formatCompact(save.coins)}</span>
+          ${save.shards > 0 || this.tab === 'skins' ? `<span class="rm-wallet-chip shards">${svgIcon('gem')} ${save.shards}</span>` : ''}
+        </span>
       </div>
       <button class="rm-btn rm-close-btn" data-act="close" aria-label="Close">${svgIcon('close')}</button>
+    `;
+
+    const equippedSkin = skins.getEquippedSkin(save);
+    const build = callbacks.getBuildSummary?.() ?? {
+      damage: Math.round(calcDrillDamage(save.upgrades.damage, save.prestigeLevel, save.ascensionTier)),
+      bounces: calcMaxBounces(save.upgrades.bounces),
+      blades: calcMultiOrbCount(save.upgrades.multiorb),
+      orbRadiusPx: 14,
+      critPct: 0,
+      coinMult:
+        Math.round(
+          calcOreValueMultiplier(save.upgrades.orevalue) *
+            getAscensionCoinMultiplier(save.ascensionTier) *
+            (equippedSkin.passiveId === 'prospectors_teeth' ? 1.2 : equippedSkin.passiveId === 'midas_magnetism' ? 1.15 : 1) *
+            10
+        ) / 10,
+      tntPct: 8,
+      relicCount: 0,
+      synergies: { explosive: 0, ricochet: 0, precision: 0, greed: 0 },
+    };
+
+    const buildStripHtml = `
+      <div class="rm-build-strip" aria-label="${i18n.t('build_stats')}">
+        <span class="rm-stat-chip">${i18n.t('dmg_label')}: <b>${formatCompact(build.damage)}</b></span>
+        <span class="rm-stat-chip">${i18n.t('bounces')}: <b>${build.bounces}</b></span>
+        <span class="rm-stat-chip"><b>${i18n.t('blades_up_fmt').replace('{n}', String(build.blades)).replace(/[!！]/g, '')}</b></span>
+        <span class="rm-stat-chip">×<b>${build.coinMult}</b> ${i18n.t('coins')}</span>
+        ${build.critPct > 0 ? `<span class="rm-stat-chip">CRIT: <b>${build.critPct}%</b></span>` : ''}
+      </div>
     `;
 
     let bodyHtml = '';
@@ -210,9 +282,30 @@ export class ShopOverlay {
         `;
       }).join('');
 
+      const removeAdsHtml =
+        callbacks.removeAds?.visible && !save.adsRemoved
+          ? `<div class="rm-upgrade-plaque" style="border-color:#fbbf24;background:linear-gradient(180deg, rgba(146,64,14,0.38) 0%, rgba(45,30,21,0.92) 100%);">
+              <div class="rm-icon-socket" style="border-color:#fbbf24;">
+                ${svgIcon('trophy')}
+              </div>
+              <div style="flex:1;min-width:0;">
+                <div style="font-weight:900;font-size:13px;color:#fde047;text-shadow:0 2px 0 #120c08;">
+                  ${i18n.t('remove_ads_title')}
+                </div>
+                <div style="font-size:11px;color:#fed7aa;line-height:1.25;">
+                  ${i18n.t('remove_ads_desc')}
+                </div>
+              </div>
+              <button class="rm-btn rm-btn-gold" style="min-width:74px;min-height:42px;padding:6px 10px;font-size:12px;" data-act="remove-ads">
+                ${callbacks.removeAds.priceString}
+              </button>
+            </div>`
+          : '';
+
       bodyHtml = `
+        ${buildStripHtml}
         <div class="rm-scroll-area">
-          <div class="rm-upgrade-list">${plaques}</div>
+          <div class="rm-upgrade-list">${removeAdsHtml}${plaques}</div>
         </div>
         ${prestigeBtn}
       `;
@@ -229,12 +322,14 @@ export class ShopOverlay {
           actionHtml = `<button class="rm-btn rm-btn-green" style="min-height:34px;font-size:11px;" data-equip="${skin.id}">${i18n.t('select_btn')}</button>`;
         } else {
           const canBuyCoin = Boolean(skin.coinCost && save.coins >= skin.coinCost);
+          const shardCost = skins.getShardUnlockCost(skin);
+          const canBuyShard = Boolean(callbacks.onUnlockSkinShards && shardCost > 0 && save.shards >= shardCost);
           const skinAdBtn = skin.rvCost
             ? AdButton.renderMarkup({
                 labelHtml: `${rvDone}/${skin.rvCost}`,
                 attrs: `data-rv-skin="${skin.id}"`,
                 className: 'rm-btn rm-btn-gold',
-                style: 'min-height:32px;font-size:11px;padding:4px 8px;width:100%;',
+                style: 'min-height:34px;font-size:11px;padding:4px 8px;width:100%;',
                 fallbackMode: 'hide',
               })
             : '';
@@ -243,8 +338,15 @@ export class ShopOverlay {
             <div style="display:flex;flex-direction:column;gap:4px;align-items:center;width:100%;">
               ${
                 skin.coinCost
-                  ? `<button class="rm-btn ${canBuyCoin ? 'rm-btn-green' : 'unaffordable'}" style="min-height:32px;font-size:11px;padding:4px 8px;width:100%;" data-coin-unlock="${skin.id}" ${canBuyCoin ? '' : 'disabled'}>
+                  ? `<button class="rm-btn ${canBuyCoin ? 'rm-btn-green' : 'unaffordable'}" style="min-height:34px;font-size:11px;padding:4px 8px;width:100%;" data-coin-unlock="${skin.id}" ${canBuyCoin ? '' : 'disabled'}>
                       ${svgIcon('coin')} ${formatCompact(skin.coinCost)}
+                    </button>`
+                  : ''
+              }
+              ${
+                callbacks.onUnlockSkinShards && shardCost > 0 && save.shards > 0
+                  ? `<button class="rm-btn ${canBuyShard ? 'rm-btn-primary' : 'unaffordable'}" style="min-height:34px;font-size:11px;padding:4px 8px;width:100%;border-color:#c084fc;" data-shard-unlock="${skin.id}" ${canBuyShard ? '' : 'disabled'}>
+                      ${svgIcon('gem')} ${i18n.t('unlock_shards').replace('{n}', String(shardCost))}
                     </button>`
                   : ''
               }
@@ -269,7 +371,24 @@ export class ShopOverlay {
         `;
       }).join('');
 
-      bodyHtml = `<div class="rm-scroll-area"><div class="rm-upgrade-grid">${skinCards}</div></div>`;
+      const freeShardsBtn =
+        callbacks.canOfferFreeShards && callbacks.onFreeShardsAd
+          ? AdButton.renderMarkup({
+              labelHtml: i18n.t('free_2_shards'),
+              attrs: 'data-act="free-shards-ad"',
+              className: 'rm-btn rm-btn-gold',
+              style: 'min-height:36px;font-size:12px;padding:4px 12px;',
+              fallbackMode: 'hide',
+            })
+          : '';
+      const freeShardsHtml = freeShardsBtn
+        ? `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 10px;border-radius:10px;background:rgba(15,23,42,0.7);border:1px solid rgba(192,132,252,0.4);margin-bottom:8px;">
+            <span style="font-size:12px;font-weight:800;color:#e9d5ff;display:inline-flex;align-items:center;gap:5px;">${svgIcon('gem')} ${i18n.t('shards')}</span>
+            ${freeShardsBtn}
+          </div>`
+        : '';
+
+      bodyHtml = `<div class="rm-scroll-area">${freeShardsHtml}<div class="rm-upgrade-grid">${skinCards}</div></div>`;
     }
 
     this.bodyEl.innerHTML = bodyHtml;
@@ -303,6 +422,15 @@ export class ShopOverlay {
       this.render(save, economy, skins, progression, freeUpgradeCandidate, callbacks);
     });
     this.bodyEl.querySelector('[data-act="prestige"]')?.addEventListener('click', callbacks.onPrestige);
+    this.bodyEl.querySelector('[data-act="remove-ads"]')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget as HTMLButtonElement | null;
+      if (btn) btn.disabled = true;
+      try {
+        await callbacks.removeAds?.onPurchase();
+      } finally {
+        if (btn && btn.isConnected) btn.disabled = false;
+      }
+    });
 
     this.bodyEl.querySelectorAll('[data-upg]').forEach((el) => {
       el.addEventListener('click', () => {
@@ -338,6 +466,20 @@ export class ShopOverlay {
         callbacks.onUnlockSkinAd(id);
       });
     });
+
+    this.bodyEl.querySelectorAll('[data-shard-unlock]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const id = (el as HTMLElement).dataset.shardUnlock!;
+        callbacks.onUnlockSkinShards?.(id);
+      });
+    });
+
+    this.bodyEl.querySelector('[data-act="free-shards-ad"]')?.addEventListener('click', () => {
+      callbacks.onFreeShardsAd?.();
+    });
+
+    const scrollEl = this.bodyEl.querySelector('.rm-scroll-area');
+    if (scrollEl && prevScroll > 0) scrollEl.scrollTop = prevScroll;
   }
 
   close(): void {

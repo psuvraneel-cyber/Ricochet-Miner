@@ -20,6 +20,7 @@ export class ViewportManager {
   private onResizeCb: ((layout: ViewportLayout) => void) | null = null;
   /** Density cap set by AdaptiveResolution (never above MAX_CANVAS_DPR). */
   private dprCap: number = MAX_CANVAS_DPR;
+  private customTopSafeOffsetPx: number | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -34,6 +35,14 @@ export class ViewportManager {
 
   getLayout(): ViewportLayout {
     return this.layout;
+  }
+
+  /** Ensure portrait world origin clears the live dynamic HUD stack without covering the turret. */
+  setTopSafeOffset(px: number): void {
+    const clean = Math.max(0, Math.round(px));
+    if (this.customTopSafeOffsetPx === clean) return;
+    this.customTopSafeOffsetPx = clean;
+    this.handleResize();
   }
 
   /** Lower (or restore) the backing-store density cap and resize the canvas if it changes. */
@@ -51,8 +60,11 @@ export class ViewportManager {
   };
 
   private computeLayout(): ViewportLayout {
-    const cssWidth = Math.max(320, window.innerWidth);
-    const cssHeight = Math.max(400, window.innerHeight);
+    const parent = this.canvas.parentElement;
+    const rawW = parent && parent.clientWidth > 0 ? parent.clientWidth : window.innerWidth;
+    const rawH = parent && parent.clientHeight > 0 ? parent.clientHeight : window.innerHeight;
+    const cssWidth = Math.max(320, rawW);
+    const cssHeight = Math.max(360, rawH);
     // Cap at 2x: a 3x full-screen backbuffer on a 390x844 phone is 11.3 MB and ~3x the raster
     // cost (measured 14-18 fps vs 48-54 fps at 1.5x under identical load), with no visible gain.
     const dpr = Math.min(MAX_CANVAS_DPR, this.dprCap, Math.max(1, window.devicePixelRatio || 1));
@@ -67,8 +79,9 @@ export class ViewportManager {
     const shaftWidthPx = PHYSICS_CONFIG.SHAFT_WIDTH * scale;
     const shaftX = (cssWidth - shaftWidthPx) * 0.5;
     // Offset playable world cleanly below top HUD bar on vertical/portrait phones so the drill turret stays 100% visible
+    const basePortraitOffset = Math.round(Math.min(106, Math.max(86, cssHeight * 0.105)));
     const topOffsetPx = isPortrait
-      ? Math.round(Math.min(106, Math.max(86, cssHeight * 0.105)))
+      ? Math.max(basePortraitOffset, Math.min(180, this.customTopSafeOffsetPx ?? basePortraitOffset))
       : 0;
 
     return {

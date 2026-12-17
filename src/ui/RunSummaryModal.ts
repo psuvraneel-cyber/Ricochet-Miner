@@ -13,6 +13,8 @@ import { UI_ICONS } from './uiAssets';
 export interface RunSummaryOptions {
   coinsEarned: number;
   maxDepthMeters: number;
+  coinsWallet?: number;
+  shardsWallet?: number;
   isNewBest: boolean;
   affordableUpgradeCount: number;
   showDoubleAd: boolean;
@@ -24,6 +26,7 @@ export interface RunSummaryOptions {
   onOpenShop: () => void;
   onDoubleAd: () => void;
   onExtraLaunchAd: () => void;
+  onSummaryTick?: (progress01: number) => void;
   /** "Come back tomorrow" hooks: daily reward / tomorrow preview / offline haul teaser. */
   retention?: Array<{ text: string; iconUrl?: string; actionLabel?: string; onAction?: () => void }>;
   /** Concrete "one more run" goal shown under the stats. */
@@ -36,6 +39,12 @@ export interface RunSummaryOptions {
     /** Point a brand-new player at one upgrade (pulsing chip + hint) until they buy something. */
     guide?: { id: UpgradeId; hint: string };
   };
+  /** Run telemetry highlights shown as compact badges below stats. */
+  highlights?: {
+    blocksSmashed: number;
+    maxCombo: number;
+    tntCount: number;
+  };
 }
 
 export class RunSummaryModal {
@@ -43,11 +52,14 @@ export class RunSummaryModal {
   private isOpen = false;
   private refreshQuickFn: (() => void) | null = null;
   private lastOpts: RunSummaryOptions | null = null;
+  private animRafId: number | null = null;
 
   constructor(root: HTMLElement) {
     this.backdrop = document.createElement('div');
     this.backdrop.className = 'rm-modal-backdrop';
     this.backdrop.style.display = 'none';
+    this.backdrop.setAttribute('role', 'dialog');
+    this.backdrop.setAttribute('aria-modal', 'true');
     root.appendChild(this.backdrop);
 
     PlatformSDK.onAdAvailabilityChange(() => {
@@ -96,42 +108,64 @@ export class RunSummaryModal {
         })
       : '';
 
+    const highlightsHtml = opts.highlights
+      ? `<div class="rm-run-highlights">
+          <span class="rm-highlight-pill">${i18n.t('stat_blocks')}: <b>${opts.highlights.blocksSmashed}</b></span>
+          <span class="rm-highlight-pill">${i18n.t('stat_chain')}: <b>${opts.highlights.maxCombo}x</b></span>
+          ${opts.highlights.tntCount > 0 ? `<span class="rm-highlight-pill">${i18n.t('stat_tnt')}: <b>${opts.highlights.tntCount}</b></span>` : ''}
+        </div>`
+      : '';
+
+    const walletHtml =
+      typeof opts.coinsWallet === 'number'
+        ? `<div class="rm-wallet-bar" style="justify-content:center;">
+            <span class="rm-wallet-chip">${svgIcon('coin')} ${formatCompact(opts.coinsWallet)}</span>
+            ${(opts.shardsWallet ?? 0) > 0 ? `<span class="rm-wallet-chip shards">${svgIcon('gem')} ${opts.shardsWallet}</span>` : ''}
+          </div>`
+        : '';
+
     this.backdrop.innerHTML = `
       <div class="arcade-modal-shell">
-        <img src="${UI_ICONS.trophy}" class="rm-crown-icon" style="width:64px;height:64px;" alt="" />
-        <div style="display:flex;flex-direction:column;align-items:center;gap:4px;">
+        <img src="${UI_ICONS.trophy}" class="rm-crown-icon" style="width:56px;height:56px;" alt="" />
+        <div style="display:flex;flex-direction:column;align-items:center;gap:4px;flex-shrink:0;">
           ${opts.isNewBest ? `<div class="rm-new-best">${i18n.t('new_best_badge')}</div>` : ''}
           <div class="rm-header-plaque">${i18n.t('run_complete')}</div>
+          ${walletHtml}
         </div>
 
-        ${teaserHtml}
+        <div class="rm-scroll-area" style="display:flex;flex-direction:column;gap:8px;">
+          ${teaserHtml}
 
-        <div class="rm-stat-row">
-          <div class="rm-stat-plaque">
-            <img src="${UI_ICONS.coinStack}" style="width:36px;height:36px;object-fit:contain;" alt="" />
-            <div style="font-size:11px;color:#cbd5e1;font-weight:800;">${i18n.t('earned_coins')}</div>
-            <div style="font-size:21px;font-weight:900;color:#fbbf24;text-shadow:0 2px 0 #120c08;">${formatCompact(opts.coinsEarned)}</div>
+          <div class="rm-stat-row">
+            <div class="rm-stat-plaque">
+              <img src="${UI_ICONS.coinStack}" style="width:34px;height:34px;object-fit:contain;" alt="" />
+              <div style="font-size:11px;color:#cbd5e1;font-weight:800;">${i18n.t('earned_coins')}</div>
+              <div data-sum="coins" style="font-size:21px;font-weight:900;color:#fbbf24;text-shadow:0 2px 0 #120c08;">${formatCompact(opts.coinsEarned)}</div>
+            </div>
+            <div class="rm-stat-plaque">
+              <img src="${UI_ICONS.drillDamage}" style="width:34px;height:34px;object-fit:contain;" alt="" />
+              <div style="font-size:11px;color:#cbd5e1;font-weight:800;">${i18n.t('max_depth')}</div>
+              <div style="font-size:21px;font-weight:900;color:#fffbeb;text-shadow:0 2px 0 #120c08;">${formatMeters(opts.maxDepthMeters)}</div>
+            </div>
           </div>
-          <div class="rm-stat-plaque">
-            <img src="${UI_ICONS.drillDamage}" style="width:36px;height:36px;object-fit:contain;" alt="" />
-            <div style="font-size:11px;color:#cbd5e1;font-weight:800;">${i18n.t('max_depth')}</div>
-            <div style="font-size:21px;font-weight:900;color:#fffbeb;text-shadow:0 2px 0 #120c08;">${formatMeters(opts.maxDepthMeters)}</div>
+          ${highlightsHtml}
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:7px;flex-shrink:0;">
+          <div style="display:flex;gap:8px;">
+            <button class="rm-btn rm-btn-green" style="flex:1;min-height:48px;" data-act="relaunch">
+              ${svgIcon('play')} ${i18n.t('launch_again')}
+            </button>
+            <button class="rm-btn rm-btn-primary" style="flex:1;min-height:48px;" data-act="shop">
+              <img src="${UI_ICONS.drillDamage}" style="width:20px;height:20px;object-fit:contain;" alt="" />
+              ${i18n.t('upgrades')}
+              ${opts.affordableUpgradeCount > 0 ? `<span class="rm-badge-count">${opts.affordableUpgradeCount}</span>` : ''}
+            </button>
           </div>
-        </div>
 
-        <div style="display:flex;gap:8px;">
-          <button class="rm-btn rm-btn-green" style="flex:1;min-height:48px;" data-act="relaunch">
-            ${svgIcon('play')} ${i18n.t('launch_again')}
-          </button>
-          <button class="rm-btn rm-btn-primary" style="flex:1;min-height:48px;" data-act="shop">
-            <img src="${UI_ICONS.drillDamage}" style="width:20px;height:20px;object-fit:contain;" alt="" />
-            ${i18n.t('upgrades')}
-            ${opts.affordableUpgradeCount > 0 ? `<span class="rm-badge-count">${opts.affordableUpgradeCount}</span>` : ''}
-          </button>
+          ${extraBtn}
+          ${doubleBtn}
         </div>
-
-        ${extraBtn}
-        ${doubleBtn}
       </div>
     `;
     this.backdrop.style.display = 'flex';
@@ -153,6 +187,32 @@ export class RunSummaryModal {
     this.mountQuickUpgrades(opts);
     this.backdrop.querySelector('[data-act="double"]')?.addEventListener('click', opts.onDoubleAd);
     this.backdrop.querySelector('[data-act="extra"]')?.addEventListener('click', opts.onExtraLaunchAd);
+      this.animateCoinsEarned(opts.coinsEarned, opts.onSummaryTick);
+  }
+
+  private animateCoinsEarned(target: number, onTick?: (progress01: number) => void): void {
+    if (this.animRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.animRafId);
+      this.animRafId = null;
+    }
+    const el = this.backdrop.querySelector('[data-sum="coins"]') as HTMLElement | null;
+    if (!el || target <= 0 || typeof requestAnimationFrame !== 'function') return;
+    const startMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const durationMs = 420;
+    const step = (now: number) => {
+      if (!this.isOpen) return;
+      const t = Math.min(1, (now - startMs) / durationMs);
+      const eased = 1 - Math.pow(1 - t, 3);
+      el.textContent = formatCompact(Math.round(target * eased));
+      onTick?.(t);
+      if (t < 1) {
+        this.animRafId = requestAnimationFrame(step);
+      } else {
+        el.textContent = formatCompact(target);
+        this.animRafId = null;
+      }
+    };
+    this.animRafId = requestAnimationFrame(step);
   }
 
   private mountRetention(lines: RunSummaryOptions['retention']): void {
@@ -268,6 +328,10 @@ export class RunSummaryModal {
   hide(): void {
     this.isOpen = false;
     this.lastOpts = null;
+    if (this.animRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.animRafId);
+      this.animRafId = null;
+    }
     this.backdrop.style.display = 'none';
   }
 }

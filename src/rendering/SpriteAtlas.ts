@@ -139,6 +139,7 @@ export class SpriteAtlas {
   // Failed lazy loads retry with exponential backoff (2s, 4s, ... capped at 30s)
   private lazyRetryAtMs = new Map<string, number>();
   private lazyFailures = new Map<string, number>();
+  private glowSprites = new Map<string, HTMLCanvasElement>();
 
   private static isLazyKey(key: string): boolean {
     return (
@@ -204,6 +205,28 @@ export class SpriteAtlas {
 
   getLogoEmblemUrl(): string {
     return logoEmblemUrl;
+  }
+
+  /** Pre-baked 64x64 radial glow canvas cached by key (avoids per-frame createRadialGradient). */
+  getGlowSprite(key: string, innerRgba: string, midRgba?: string): HTMLCanvasElement | null {
+    const cached = this.glowSprites.get(key);
+    if (cached) return cached;
+    if (typeof document === 'undefined') return null;
+    const c = document.createElement('canvas');
+    c.width = 64;
+    c.height = 64;
+    const ctx = c.getContext('2d');
+    if (!ctx) return null;
+    const g = ctx.createRadialGradient(32, 32, 2, 32, 32, 32);
+    g.addColorStop(0, innerRgba);
+    if (midRgba) {
+      g.addColorStop(0.55, midRgba);
+    }
+    g.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 64, 64);
+    this.glowSprites.set(key, c);
+    return c;
   }
 
   getSkinThumbnailUrl(skinId: string): string {

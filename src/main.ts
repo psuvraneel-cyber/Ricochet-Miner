@@ -11,6 +11,7 @@ import {
   RETENTION_STRIP_MIN_RUNS,
   SKILL_CONFIG,
   UPGRADES,
+  calcTntRadiusPx,
   firstUpgradeGuide,
   getMuzzlePosition,
   type ArtifactId,
@@ -25,6 +26,15 @@ import { InputManager, type AimFeedback } from './core/InputManager';
 import { StateMachine } from './core/StateMachine';
 import { ViewportManager } from './core/ViewportManager';
 import { i18n, type SupportedLocale, type TranslationKey } from './i18n/translations';
+import {
+  hideAndroidSplash,
+  isAndroidBuild,
+  minimizeOrExitAndroidApp,
+  setupAndroidShell,
+  triggerNativeHaptic,
+} from './native/AndroidBridge';
+import { BillingService } from './native/BillingService';
+import { PlayGamesService } from './native/PlayGamesService';
 import { PhysicsEngine } from './physics/PhysicsEngine';
 import { FloatingTextPool } from './rendering/FloatingTextPool';
 import { JuiceSystem } from './rendering/JuiceSystem';
@@ -41,7 +51,8 @@ import {
   type StorageLike,
 } from './sdk/SaveManager';
 import type { ChunkSpriteKey } from './rendering/SpriteAtlas';
-import { ArtifactSystem } from './systems/ArtifactSystem';
+import { ArtifactSystem, RELIC_REROLL_SHARDS } from './systems/ArtifactSystem';
+import { computeRigBuildSummary } from './systems/BuildSummary';
 import { HitChain } from './systems/HitChain';
 import { VaultDraftGate } from './systems/VaultDraftGate';
 import { CORE_UPGRADES, FirstSessionDirector, bossAheadRemaining, isBladeUpgradeLaunch } from './systems/FirstSession';
@@ -77,6 +88,7 @@ import { formatCompact } from './utils/format';
 import { AdaptiveResolution } from './core/AdaptiveResolution';
 import { BiomeTheme } from './world/BiomeTheme';
 import type { BlockEntity, CoinDrop, CompanionDroneState, Orb } from './world/Entities';
+import { rollShaftAnomaly, type ShaftAnomalySpec } from './world/ShaftAnomalies';
 import { ShaftGenerator } from './world/ShaftGenerator';
 
 function safeLocalStorage(): StorageLike | null {
@@ -197,8 +209,11 @@ class RicochetMinerApp {
   private retention = new RetentionSystem();
   private skins = new SkinSystem();
   private artifacts = new ArtifactSystem();
-  private monetization = new MonetizationSystem();
+  private monetization = new MonetizationSystem(
+    typeof __PLATFORM__ !== 'undefined' ? __PLATFORM__ : 'mock'
+  );
   private audio = new AudioEngine(false);
+  private lastBackPressMs = 0;
 
   private hud!: HUDController;
   private ftue!: FTUEOverlay;
@@ -226,7 +241,13 @@ class RicochetMinerApp {
   private targetedBlockId: number | null = null;
   private secondTargetedBlockId: number | null = null;
   private trajectoryBounceIdx = 14;
+  private passedRingIds: number[] = [];
+  private firstBounceIsWall = false;
+  private predictedBlastIds: number[] = [];
+  private lastAimLockBlockId: number | null = null;
   private aimFeedback: AimFeedback | null = null;
+  private currentAnomaly: ShaftAnomalySpec | null = null;
+  private lastAnnouncedBiomeIdx = 0;
 
   private pendingVolleyOrbs = 0;
   private volleyTimerS = 0;
@@ -256,6 +277,10 @@ class RicochetMinerApp {
   private turretRecoil = 0;
   private timeS = 0;
   private magPulseCooldownS = 0;
+  private magPulseBufferTimerS = 0;
+  private magPulseBufferTarget: { x: number; y: number } | undefined = undefined;
+  private runEndSettleTimerS = -1;
+  private entityCompactCounter = 0;
   private overclockCharges = 1;
   private overclockTimerS = 0;
   private overclockBreakCounter = 0;
@@ -341,6 +366,46 @@ class RicochetMinerApp {
     this.audio.setMusicVolume(
       this.save.settings.musicVolume ?? (this.save.settings.musicMuted ? 'off' : 'high')
     );
+    this.syncMotionPrefs();
+    PlatformSDK.getAdapter().setAdsSuppressed?.(Boolean(this.save.adsRemoved));
+    if (isAndroidBuild()) {
+      void BillingService.getRemoveAdsInfo().then((info) => {
+        if (info.owned && !this.save.adsRemoved) {
+          this.applyAdsRemovedPurchase(false);
+        }
+      });
+      void PlayGamesService.getStatus();
+    }
+    void setupAndroidShell(
+      PlatformSDK.getAdapter() as { setOnBannerHeightChange?: (cb: (h: number) => void) => void },
+      {
+        onAppBackground: () => {
+          this.loop.setBackgroundPaused(true);
+          if (this.stateMachine.state === 'RUNNING' && !PlatformSDK.adInFlight) {
+            this.togglePause();
+          } else {
+            PlatformSDK.gameplayStop();
+          }
+          this.persistSave(true);
+          if (!PlatformSDK.adInFlight) {
+            this.audio.setSystemMuted(true);
+          }
+        },
+        onAppForeground: () => {
+          this.loop.setBackgroundPaused(false);
+          if (!PlatformSDK.adInFlight) {
+            this.audio.setSystemMuted(false);
+          }
+          if (
+            this.hasStartedGameplayOnce &&
+            (this.stateMachine.state === 'AIMING' || this.stateMachine.state === 'RUNNING')
+          ) {
+            PlatformSDK.gameplayStart();
+          }
+        },
+        onBackButton: () => this.handleAndroidBack(),
+      }
+    );
     if (!this.save.settings.aimModeUserSet) {
       this.save.settings.aimMode = this.getDefaultAimModeForDevice();
     }
@@ -369,6 +434,22 @@ class RicochetMinerApp {
     if (typeof window !== 'undefined') {
       window.addEventListener('pagehide', () => this.persistSave(true));
       window.addEventListener('storage', (e) => this.tabs.handleStorageEvent(e));
+      window.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape') return;
+        const st = this.stateMachine.state;
+        if (st === 'AIMING' || st === 'RUNNING') {
+          this.togglePause();
+          return;
+        }
+        const closeBtn = document.querySelector(
+          '.rm-modal-backdrop[style*="flex"] [data-act="close"], .rm-modal-backdrop[style*="flex"] [data-set="close"]'
+        ) as HTMLElement | null;
+        if (closeBtn) {
+          closeBtn.click();
+        } else if (st === 'PAUSED') {
+          this.togglePause();
+        }
+      });
     }
 
     PlatformSDK.setAdLifecycleCallbacks({
@@ -402,6 +483,7 @@ class RicochetMinerApp {
     this.setupPhysicsEvents();
 
     await this.renderer.preloadAssets();
+    void hideAndroidSplash();
 
     this.generator = new ShaftGenerator({
       baseRowOffset: this.progression.getBaseRowOffset(this.save),
@@ -414,7 +496,7 @@ class RicochetMinerApp {
 
     this.loop = new GameLoop({
       onFixedUpdate: (dt) => this.fixedUpdate(dt),
-      onRender: (_alpha, rawDt) => this.render(rawDt),
+      onRender: (alpha, rawDt) => this.render(rawDt, alpha),
       onFrameTime: (ms) => this.resolution.sample(ms),
       onVisibilityBlur: () => {
         this.input?.setLocked(false);
@@ -425,23 +507,28 @@ class RicochetMinerApp {
       this.syncMusicStateIfChanged();
     });
 
-    this.stateMachine.transition('AIMING');
-    this.titleOverlay.hideImmediate();
+    this.stateMachine.transition('TITLE');
+    this.showTitleScreen();
     this.ftue.setTouchInput(this.isTouchInput());
     this.hud.setTouchInput(this.isTouchInput());
     this.ftue.setAimMode(this.save.settings.aimMode);
     this.ftue.updateLayout(this.viewport.getLayout());
-    this.ftue.setVisible(!this.save.ftueDone);
-    this.hasStartedGameplayOnce = true;
+    this.ftue.setVisible(false);
+    if (isAndroidBuild()) {
+      this.hasStartedGameplayOnce = true;
+    }
     PlatformSDK.loadingStop();
     this.loop.start();
 
-    // Offline Idle Drill check (defer gameplayStart until modal is dismissed if shown)
+    // Offline Idle Drill check (defer gameplayStart until modal is dismissed or PLAY is tapped)
     const offlineCoins = this.retention.calculateOfflineEarnings(this.save, nowMs);
     if (offlineCoins > 0) {
       this.stateMachine.transition('SHOP');
       this.retentionModals.showOfflineModal(offlineCoins, async (doubled) => {
         this.audio.unlock();
+        if (!this.hasStartedGameplayOnce) {
+          this.hasStartedGameplayOnce = true;
+        }
         let payout = offlineCoins;
         if (doubled) {
           const res = await this.monetization.showRewarded('rv_offline_double');
@@ -455,13 +542,11 @@ class RicochetMinerApp {
         this.save.coins += payout;
         this.save.totalCoinsEarned += payout;
         this.persistSave();
-        this.resumeToAiming();
-        this.maybeAutoOpenDailyLogin();
+        this.stateMachine.transition('TITLE');
+        this.showTitleScreen();
       });
-    } else {
-      PlatformSDK.gameplayStart();
-      this.maybeAutoOpenDailyLogin();
     }
+    this.syncAndroidBottomBanner();
   }
 
   private setupUI(): void {
@@ -564,13 +649,14 @@ class RicochetMinerApp {
         this.trajectorySecondImpact = null;
         this.targetedBlockId = null;
         this.secondTargetedBlockId = null;
+        this.passedRingIds = [];
         this.aimFeedback = null;
         this.persistSave();
       },
       onToggleSpeed: () => {
         // Remembered for the session instead of resetting to 1x on every launch
         this.userSpeedMult = this.userSpeedMult > 1 ? 1 : 2;
-        this.loop.setSpeedMultiplier(this.userSpeedMult);
+        this.applySpeedMultiplier(this.userSpeedMult);
         this.audio.playClick();
       },
       onRecall: () => this.recallAllOrbs(),
@@ -588,8 +674,6 @@ class RicochetMinerApp {
             if (reward > 0) {
               this.audio.playUpgrade();
               this.persistSave();
-              this.retentionModals.hide();
-              this.resumeToAiming();
             }
           },
           () => {
@@ -670,6 +754,7 @@ class RicochetMinerApp {
     this.input = new InputManager(this.canvas, {
       canAim: () => this.stateMachine.state === 'AIMING',
       isRunning: () => this.stateMachine.state === 'RUNNING',
+      isTapFireGuarded: () => Boolean(this.save.ftueDone),
       getAimMode: () => this.save.settings.aimMode,
       getLauncherPos: () => ({
         x: PHYSICS_CONFIG.SHAFT_WIDTH * 0.5,
@@ -696,6 +781,7 @@ class RicochetMinerApp {
           this.trajectorySecondImpact = null;
           this.targetedBlockId = null;
           this.secondTargetedBlockId = null;
+          this.passedRingIds = [];
           this.trajectoryBounceIdx = PHYSICS_CONFIG.TRAJECTORY_DOTS;
           return;
         }
@@ -709,12 +795,20 @@ class RicochetMinerApp {
           PHYSICS_CONFIG.LAUNCHER_Y,
           angleRad
         );
+        const tntRadiusPx =
+          calcTntRadiusPx(this.save.upgrades.orbsize) *
+          (1 + 0.2 * this.artifacts.getStack('prism_multiply') * this.economy.getRelicPotencyMult(this.save)) *
+          (this.currentAnomaly?.tntRadiusMult ?? 1);
         const preview = this.physics.computeTrajectoryPreview(
           muzzle.x,
           muzzle.y,
           angleRad,
           orbR,
-          this.entities
+          this.entities,
+          2,
+          this.currentAnomaly?.gravityMult ?? 1,
+          tntRadiusPx,
+          this.save.overdrivePasses > 0
         );
         this.trajectoryDots = preview.dots;
         this.trajectoryImpact = preview.impactPoint;
@@ -722,6 +816,29 @@ class RicochetMinerApp {
         this.targetedBlockId = preview.impactBlockId;
         this.secondTargetedBlockId = preview.secondImpactBlockId;
         this.trajectoryBounceIdx = preview.bounceStartIdx;
+        this.passedRingIds = preview.passedRingIds;
+        this.firstBounceIsWall = preview.firstBounceIsWall;
+        this.predictedBlastIds = preview.predictedBlastIds;
+
+        const lockId = preview.impactBlockId ?? preview.secondImpactBlockId;
+        if (lockId !== this.lastAimLockBlockId) {
+          this.lastAimLockBlockId = lockId;
+          if (lockId !== null) {
+            const target = this.entities.find((e) => e.id === lockId);
+            if (
+              target &&
+              (target.kind === 'tnt' ||
+                target.kind === 'vault' ||
+                target.kind === 'geode' ||
+                target.kind === 'boss_core' ||
+                target.kind === 'goblin' ||
+                target.id === this.bullseyeId)
+            ) {
+              this.audio.playAimLock();
+              this.fireHaptic('light');
+            }
+          }
+        }
       },
       onLaunch: (angleRad) => {
         if (!this.save.ftueDone) {
@@ -730,7 +847,7 @@ class RicochetMinerApp {
         }
         this.launchVolley(this.applyFirstRunAimAssist(angleRad));
       },
-      onActiveMagPulse: () => this.activateMagPulse(),
+      onActiveMagPulse: (pt) => this.activateMagPulse(pt),
       onActiveOverclock: () => this.activateOverclock(),
       onQuickRelaunch: () => {
         if (this.stateMachine.state === 'RUN_SUMMARY') {
@@ -784,7 +901,7 @@ class RicochetMinerApp {
     slot.vx = (Math.random() - 0.5) * 140;
     slot.vy = -140 - Math.random() * 80;
     slot.value = value;
-    slot.life = 0.7;
+    slot.life = 1.6;
     slot.magnetized = true;
     slot.alive = true;
   }
@@ -818,9 +935,43 @@ class RicochetMinerApp {
             cx
           );
         }
+        const bounceAngle =
+          meta?.nx !== undefined && meta?.ny !== undefined
+            ? Math.atan2(meta.ny, meta.nx)
+            : Math.atan2(-orb.vy, -orb.vx);
+        this.particles.emitDirectionalBurst(
+          cx,
+          cy,
+          bounceAngle,
+          1.1,
+          cleaved ? 8 : 5,
+          cleaved ? '#67e8f9' : block.kind === 'ore' ? '#fde047' : '#e2e8f0',
+          140,
+          320,
+          3.2,
+          0.22
+        );
         if (cleaved) {
+          this.juice.triggerHitStop(0.018);
+          this.fireHaptic('light');
           this.particles.emitSparks(cx, cy, 10, '#fde047');
+          this.juice.addSlashArc(
+            cx,
+            cy,
+            Math.atan2(orb.vy, orb.vx),
+            Math.max(30, orb.radius * 2.1),
+            '#67e8f9'
+          );
         } else {
+          if (meta?.critFired) {
+            this.juice.addSlashArc(
+              cx,
+              cy,
+              Math.atan2(orb.vy, orb.vx),
+              Math.max(28, orb.radius * 1.9),
+              '#fde047'
+            );
+          }
           this.particles.emitRockShards(cx, cy, 6, block.kind === 'frost' ? '#bae6fd' : '#e2e8f0');
         }
         this.juice.triggerShake(cleaved ? 3.5 : 1.8);
@@ -853,6 +1004,10 @@ class RicochetMinerApp {
         this.save.totalCoinsEarned += payout;
         this.save.stats.blocksDestroyed += 1;
         this.retention.recordQuestProgress(this.save, 'blocksDestroyed', 1);
+        // Active combat loop: every block destroyed shaves 0.18s off Mag-Pulse cooldown
+        if (this.magPulseCooldownS > 0) {
+          this.magPulseCooldownS = Math.max(0, this.magPulseCooldownS - 0.18);
+        }
         if (!isTnt) {
           this.audio.playCrunch(this.toSfxMaterial(block), cx);
           const chunkKind: ChunkSpriteKey =
@@ -902,6 +1057,7 @@ class RicochetMinerApp {
           this.retention.recordQuestProgress(this.save, 'vaultsBroken', 1);
           this.audio.playFanfare();
           this.juice.triggerHitStop(0.04);
+          this.particles.emitConfetti(cx, cy, 24);
           this.floatingText.spawn(cx, cy - 18, '+1 SHARD!', '#e879f9', 1.25);
           PlatformSDK.happytime();
           // Relics are scarce: one vault draft per shaft (boss gates still draft)
@@ -918,6 +1074,7 @@ class RicochetMinerApp {
         this.maybeTriggerShot1Moment(x, y);
         this.registerFrenzyTnt();
         this.audio.playExplosion(x);
+        this.fireHaptic('medium');
         if (this.runTntCount >= 2) {
           this.audio.duck(350, 0.55);
         }
@@ -960,12 +1117,16 @@ class RicochetMinerApp {
         const cx = block.x + block.width * 0.5;
         const cy = block.y + block.height * 0.5;
         this.audio.playCritHit(false, cx);
+        this.juice.triggerHitStop(0.022);
+        this.fireHaptic('light');
         this.floatingText.spawn(cx, cy - 16, `CRIT ${formatCompact(Math.round(dmg))}!`, '#fde047', 1.15);
       },
       onBossWeakPointHit: (block) => {
         const cx = block.x + block.width * 0.5;
         const cy = block.y + block.height * 0.5;
         this.audio.playCritHit(true, cx);
+        this.juice.triggerHitStop(0.028);
+        this.fireHaptic('light');
         this.floatingText.spawn(cx, cy - 18, '2.0x WEAK POINT!', '#fde047', 1.2);
         this.particles.emitAdditiveSprite(cx, cy, 'spark_star', '#fde047', 64, 0.3);
       },
@@ -981,8 +1142,43 @@ class RicochetMinerApp {
       onPassiveProc: (passive, x) => {
         this.audio.playPassiveCue(passive, x);
       },
+      onPowerRingHit: (orb, ring) => {
+        const cx = ring.x + ring.width * 0.5;
+        const cy = ring.y + ring.height * 0.5;
+        this.audio.playPowerRing(orb.ringsPassed?.length ?? 1, cx);
+        this.juice.addShockwave(cx, cy, 56, '#22d3ee');
+        this.particles.emitRingSparks(cx, cy, ring.radius || 24, 14, '#67e8f9');
+        this.floatingText.spawn(cx, cy - 12, i18n.t('power_ring_hit'), '#67e8f9', 1.2);
+      },
+      onGeodeShatter: (geode, targets) => {
+        const cx = geode.x + geode.width * 0.5;
+        const cy = geode.y + geode.height * 0.5;
+        this.audio.playGeodeShatter(cx);
+        this.juice.triggerShake(5.5);
+        this.juice.addShockwave(cx, cy, 76, '#e879f9');
+        this.particles.emitBurst(cx, cy, 18, '#e879f9', 100, 320, 4.5, 0.45, 'spark', true);
+        this.floatingText.spawn(cx, cy - 16, i18n.t('geode_shatter'), '#e879f9', 1.25);
+        for (const t of targets) {
+          this.juice.addCrystalBolt(cx, cy, t.x, t.y, '#e879f9');
+          this.particles.emitSparks(t.x, t.y, 6, '#67e8f9');
+        }
+      },
+      onBumperNova: (bumper, radius) => {
+        const cx = bumper.x + bumper.width * 0.5;
+        const cy = bumper.y + bumper.height * 0.5;
+        this.audio.playBumperNova(cx);
+        this.fireHaptic('medium');
+        this.juice.triggerShake(5.5);
+        this.juice.addShockwave(cx, cy, radius, '#22d3ee');
+        this.particles.emitRingSparks(cx, cy, 20, 16, '#22d3ee');
+        this.floatingText.spawn(cx, cy - 34, i18n.t('bumper_nova'), '#22d3ee', 1.25);
+      },
       onOrbExpired: () => {
         this.audio.playOrbExpired();
+      },
+      onMagPulseSlam: (ox, oy, tx, ty) => {
+        this.juice.addCrystalBolt(ox, oy, tx, ty, '#38bdf8');
+        this.particles.emitSparks(tx, ty, 6, '#38bdf8');
       },
       onBumperHit: (orb, bumper, coins) => {
         this.aimShot.onContact(orb.id, null, null);
@@ -995,7 +1191,7 @@ class RicochetMinerApp {
         this.runCoins += bumperPayout;
         this.save.coins += bumperPayout;
         this.save.totalCoinsEarned += bumperPayout;
-        this.floatingText.spawn(cx, cy - 10, '+2 BOUNCE', '#22d3ee', 1.1);
+        this.floatingText.spawn(cx, cy + 14, '+2 BOUNCE', '#22d3ee', 1.1);
         this.particles.emitSparks(cx, cy, 10, '#e879f9');
       },
       onLaserFire: (rowY) => {
@@ -1029,6 +1225,7 @@ class RicochetMinerApp {
           );
           if (res.ascended) {
             this.audio.playVictoryFanfare();
+            this.fireHaptic('success');
             this.juice.triggerHitStop(0.06);
             this.juice.triggerShake(10);
             PlatformSDK.happytime();
@@ -1042,6 +1239,7 @@ class RicochetMinerApp {
             this.victorySlowMoTimer = 0.45;
           } else {
             this.audio.playFanfare();
+            this.fireHaptic('heavy');
             this.juice.triggerHitStop(0.05);
             this.juice.triggerShake(8);
             PlatformSDK.happytime();
@@ -1110,7 +1308,11 @@ class RicochetMinerApp {
     const layout = this.viewport.getLayout();
     const sx = layout.shaftX + lead.x * layout.scale;
     const sy = layout.topOffsetPx + (lead.y - this.cameraY) * layout.scale;
-    this.hud.updateSlamPrompt(true, sx, Math.min(layout.cssHeight - 120, Math.max(layout.topOffsetPx + 40, sy)));
+    // Keep slam prompt safely below the upper chain counter lane & top HUD stack on mobile
+    const minY = layout.isPortrait
+      ? Math.max(layout.topOffsetPx + 140, this.hud.getStackClearY() + 44)
+      : layout.topOffsetPx + 140;
+    this.hud.updateSlamPrompt(true, sx, Math.min(layout.cssHeight - 130, Math.max(minY, sy + 18)));
   }
 
   /** 0..1 visual blade power from the Drill Damage level (Lv1 = 0, Lv20+ = 1). */
@@ -1291,6 +1493,7 @@ class RicochetMinerApp {
     this.juice.triggerZoomPunch(0.04);
     this.floatingText.spawn(cx, cy - 26, `${i18n.t('goblin_jackpot')} +${formatCompact(payout)}`, '#fde047', 1.5);
     this.spawnCoinShower(cx, cy, 18);
+    this.particles.emitConfetti(cx, cy, 26);
     this.particles.emitBurst(cx, cy, 24, '#fde047', 80, 320, 5, 0.6);
     PlatformSDK.happytime();
   }
@@ -1419,8 +1622,12 @@ class RicochetMinerApp {
     }
   }
 
+  private canUseFrenzy(): boolean {
+    return this.save.runsCompleted >= 1 || !this.inFocus();
+  }
+
   private registerFrenzyHit(): void {
-    if (this.inFocus()) return;
+    if (!this.canUseFrenzy()) return;
     const t = this.runElapsedS;
     const times = this.frenzyHitTimes;
     times.push(t);
@@ -1433,7 +1640,7 @@ class RicochetMinerApp {
   }
 
   private registerFrenzyTnt(): void {
-    if (this.inFocus()) return;
+    if (!this.canUseFrenzy()) return;
     const t = this.runElapsedS;
     const times = this.frenzyTntTimes;
     times.push(t);
@@ -1489,6 +1696,14 @@ class RicochetMinerApp {
     if (!show) {
       if (this.quickDock.el.style.display !== 'none') this.quickDock.el.style.display = 'none';
       this.quickDockKey = '';
+      const consoleEl = this.uiRoot.querySelector('.rm-arcade-console') as HTMLElement | null;
+      const layoutNow = this.viewport.getLayout();
+      if (!layoutNow.isPortrait || !consoleEl) {
+        this.uiRoot.style.removeProperty('--rm-aim-stats-bottom');
+      } else {
+        const consoleTop = consoleEl.getBoundingClientRect().top || layoutNow.cssHeight - 96;
+        this.uiRoot.style.setProperty('--rm-aim-stats-bottom', `${Math.max(12, Math.round(layoutNow.cssHeight - consoleTop + 8))}px`);
+      }
       return;
     }
     const layout = this.viewport.getLayout();
@@ -1505,10 +1720,14 @@ class RicochetMinerApp {
     if (!desktop) {
       // Sit just above the bottom console, whose height varies with width & language
       const consoleEl = this.uiRoot.querySelector('.rm-arcade-console') as HTMLElement | null;
-      const top = consoleEl?.getBoundingClientRect().top ?? layout.cssHeight - 110;
-      this.quickDock.el.style.bottom = `${Math.max(12, Math.round(layout.cssHeight - top + 8))}px`;
+      const consoleTop = consoleEl?.getBoundingClientRect().top ?? layout.cssHeight - 110;
+      const dockBottom = Math.max(12, Math.round(layout.cssHeight - consoleTop + 8));
+      this.quickDock.el.style.bottom = `${dockBottom}px`;
+      const dockHeight = this.quickDock.el.offsetHeight || 54;
+      this.uiRoot.style.setProperty('--rm-aim-stats-bottom', `${dockBottom + dockHeight + 6}px`);
     } else {
       this.quickDock.el.style.bottom = '';
+      this.uiRoot.style.removeProperty('--rm-aim-stats-bottom');
     }
   }
 
@@ -1519,6 +1738,7 @@ class RicochetMinerApp {
       return false;
     }
     this.audio.playUpgrade();
+    this.fireHaptic('light');
     this.persistSave();
     return true;
   }
@@ -1535,10 +1755,15 @@ class RicochetMinerApp {
       const c = this.coins[i];
       if (c.alive) {
         c.magnetized = true;
-        c.life = Math.min(c.life, 0.45);
+        c.life = Math.min(c.life, 1.35);
       }
     }
     this.pendingVolleyOrbs = 0;
+  }
+
+  private applySpeedMultiplier(mult: number): void {
+    this.loop.setSpeedMultiplier(mult);
+    this.audio.setSpeedMultiplier(mult);
   }
 
   /**
@@ -1550,7 +1775,7 @@ class RicochetMinerApp {
     const target = idle >= AUTO_SPEED_3X_IDLE_S ? 3 : idle >= AUTO_SPEED_2X_IDLE_S ? 2 : 1;
     const desired = Math.max(this.userSpeedMult, target);
     if (this.loop.getSpeedMultiplier() !== desired) {
-      this.loop.setSpeedMultiplier(desired);
+      this.applySpeedMultiplier(desired);
     }
     if (idle >= AUTO_RECALL_IDLE_S && this.pendingVolleyOrbs <= 0 && this.victorySlowMoTimer <= 0) {
       this.lastProgressRunS = this.runElapsedS;
@@ -1584,21 +1809,31 @@ class RicochetMinerApp {
     return {
       bladePassive: skin.passiveId,
       overclockActive: this.overclockTimerS > 0,
+      frenzyActive: this.frenzyTimerS > 0,
+      gravityMult: this.currentAnomaly?.gravityMult ?? 1,
+      tntRadiusMult: this.currentAnomaly?.tntRadiusMult ?? 1,
       artifactStacks: this.artifacts.getAllStacks(),
       relicPotencyMult: this.economy.getRelicPotencyMult(this.save),
       activeWeakPointCoreIndex: this.activeWeakPointCoreIndex,
     };
   }
 
-  private activateMagPulse(): void {
+  private activateMagPulse(targetPoint?: { x: number; y: number }): void {
     if (this.stateMachine.state !== 'RUNNING') return;
     if (this.magPulseCooldownS > 0) {
-      this.audio.playError();
+      this.magPulseBufferTimerS = 0.18;
+      this.magPulseBufferTarget = targetPoint;
+      if (this.magPulseCooldownS > 0.35) {
+        this.audio.playError();
+      }
       return;
     }
+    this.magPulseBufferTimerS = 0;
+    this.magPulseBufferTarget = undefined;
     this.magPulseCooldownS = this.economy.getMagPulseCooldownS(this.save);
     this.save.magPulseUses = (this.save.magPulseUses ?? 0) + 1;
     this.audio.playMagPulse();
+    this.fireHaptic('medium');
     this.juice.triggerShake(5);
     const pulses = this.physics.triggerMagPulseSlam(
       this.orbs,
@@ -1608,8 +1843,18 @@ class RicochetMinerApp {
       this.save.upgrades.orbsize,
       this.save.prestigeLevel,
       this.save.ascensionTier,
-      this.getPhysicsModifiers()
+      this.getPhysicsModifiers(),
+      targetPoint
     );
+    if (targetPoint) {
+      this.magPulseShockwaves.push({
+        x: targetPoint.x,
+        y: targetPoint.y,
+        radius: 14,
+        maxRadius: 72,
+        alpha: 0.9,
+      });
+    }
     for (const p of pulses) {
       this.magPulseShockwaves.push({
         x: p.x,
@@ -1631,6 +1876,7 @@ class RicochetMinerApp {
     const surgeStacks = this.artifacts.getStack('overclock_surge');
     this.overclockTimerS = this.economy.getOverclockDurationS(this.save, surgeStacks);
     this.audio.playOverclock();
+    this.fireHaptic('medium');
     this.juice.triggerShake(4.5);
     if (surgeStacks > 0) {
       this.magPulseCooldownS = 0;
@@ -1641,7 +1887,7 @@ class RicochetMinerApp {
   /** Opens a Relic Draft; returns false when it can't (not RUNNING, e.g. another draft is open). */
   private openPerkDraft(source: 'vault' | 'boss'): boolean {
     if (this.stateMachine.state !== 'RUNNING') return false;
-    const choices = this.artifacts.rollDraftChoices(3);
+    let choices = this.artifacts.rollDraftChoices(3);
     if (choices.length === 0) return false;
     this.audio.playPerkOpen(source === 'vault' ? 180 : 0);
     this.stateMachine.transition('PERK_DRAFT');
@@ -1649,6 +1895,8 @@ class RicochetMinerApp {
       choices,
       currentStacks: this.artifacts.getAllStacks(),
       source,
+      shards: this.save.shards,
+      activeSynergies: this.artifacts.getActiveSynergyCounts(),
       onSelect: (id: ArtifactId) => {
         this.artifacts.addArtifact(id);
         this.audio.playPerkSelect();
@@ -1657,6 +1905,30 @@ class RicochetMinerApp {
         if (!hasAliveOrb && this.pendingVolleyOrbs <= 0 && this.victorySlowMoTimer <= 0) {
           this.finishRun();
         }
+      },
+      onReroll: () => {
+        if (this.save.shards < RELIC_REROLL_SHARDS) return null;
+        this.save.shards -= RELIC_REROLL_SHARDS;
+        this.audio.playShardReroll();
+        this.persistSave();
+        choices = this.artifacts.rollDraftChoicesExcluding(
+          3,
+          choices.map((c) => c.id)
+        );
+        return choices;
+      },
+      onFreeRerollAd: async () => {
+        const res = await this.monetization.showRewarded('rv_relic_reroll');
+        if (!res.rewarded) {
+          this.showAdFailureToast(res.reason);
+          return null;
+        }
+        this.audio.playShardReroll();
+        choices = this.artifacts.rollDraftChoicesExcluding(
+          3,
+          choices.map((c) => c.id)
+        );
+        return choices;
       },
     });
     return true;
@@ -1678,6 +1950,10 @@ class RicochetMinerApp {
     this.particles.clear();
     this.floatingText.clear();
     this.juice.clear();
+    this.magPulseBufferTimerS = 0;
+    this.magPulseBufferTarget = undefined;
+    this.runEndSettleTimerS = -1;
+    this.entityCompactCounter = 0;
 
     if (this.pendingCloudSave) {
       const cloud = this.pendingCloudSave;
@@ -1686,6 +1962,19 @@ class RicochetMinerApp {
     }
     const firstRun = this.save.runsCompleted === 0;
     const goldRush = this.goldRushArmed;
+    const runSeed = goldRush
+      ? this.retention.goldRushSeed(PlatformSDK.getServerTimeMs())
+      : firstRun
+      ? undefined
+      : shaftSeedForRun(this.save.runsCompleted);
+    const introStage = goldRush ? undefined : this.firstSession.introStage(this.save.runsCompleted);
+    this.currentAnomaly =
+      introStage === undefined
+        ? rollShaftAnomaly(this.save.runsCompleted, runSeed, goldRush)
+        : null;
+    this.passedRingIds = [];
+    this.lastAnnouncedBiomeIdx = this.progression.getSelectedBiome(this.save).index;
+
     this.generator.reset({
       baseRowOffset: this.progression.getBaseRowOffset(this.save),
       luckLevel: this.save.upgrades.luck,
@@ -1694,15 +1983,16 @@ class RicochetMinerApp {
       ascensionTier: this.save.ascensionTier,
       // Fresh layout every run (was a constant seed: every Quarry run was identical);
       // the hand-built TNT starter cluster only appears on the very first run.
-      seed: goldRush
-        ? this.retention.goldRushSeed(PlatformSDK.getServerTimeMs())
-        : firstRun
-        ? undefined
-        : shaftSeedForRun(this.save.runsCompleted),
+      seed: runSeed,
       ftueCluster: firstRun && !goldRush,
-      oreBoost: goldRush ? RETENTION_CONFIG.GOLD_RUSH_ORE_BOOST : 0,
+      oreBoost: (goldRush ? RETENTION_CONFIG.GOLD_RUSH_ORE_BOOST : 0) + (this.currentAnomaly?.oreBoost ?? 0),
+      tntBonus: this.currentAnomaly?.tntBonus ?? 0,
+      bumperBonus: this.currentAnomaly?.bumperBonus ?? 0,
+      splitterBonus: this.currentAnomaly?.splitterBonus ?? 0,
+      ringBonus: this.currentAnomaly?.ringBonus ?? 0,
+      geodeBonus: this.currentAnomaly?.geodeBonus ?? 0,
       earlyVaultDepthM: this.firstSession.earlyVaultDepthM(this.save.runsCompleted, this.save.stats.vaultsBroken),
-      introStage: goldRush ? undefined : this.firstSession.introStage(this.save.runsCompleted),
+      introStage,
       noOverclockPickups: this.inFocus(),
     });
     this.generator.ensureChunksUpToRow(24, this.entities);
@@ -1722,7 +2012,7 @@ class RicochetMinerApp {
       return { impactBlockId: p.impactBlockId, secondImpactBlockId: p.secondImpactBlockId };
     });
     const earned = this.save.stats.bullseyes + this.save.stats.bankShots;
-    if (this.bullseyeId !== null && earned === 0 && !this.bullseyeHintShown) {
+    if (this.stateMachine.state !== 'TITLE' && this.bullseyeId !== null && earned === 0 && !this.bullseyeHintShown) {
       this.bullseyeHintShown = true;
       this.hud.showToast(i18n.t('bullseye_hint'), 4500);
     }
@@ -1747,6 +2037,7 @@ class RicochetMinerApp {
     const color = bank ? '#fde047' : '#67e8f9';
     this.floatingText.spawn(cx, cy - 30, `${i18n.t(bank ? 'bank_shot' : 'bullseye')} +${formatCompact(coins)}`, color, 1.6);
     this.spawnCoinShower(cx, cy, bank ? 22 : 12);
+    this.particles.emitConfetti(cx, cy, bank ? 26 : 16);
     this.particles.emitBurst(cx, cy, bank ? 28 : 16, color, 80, 320, 5, 0.6);
     if (bank) PlatformSDK.happytime();
     // Teach the bank shot right after the first bullseye
@@ -1757,13 +2048,17 @@ class RicochetMinerApp {
 
   private launchVolley(angleRad: number): void {
     this.audio.playLaunch();
+    this.fireHaptic('light');
     this.aimFeedback = null;
     this.aimAngleRad = null;
     this.trajectoryDots = [];
     this.trajectoryImpact = null;
     this.trajectorySecondImpact = null;
+    this.firstBounceIsWall = false;
+    this.predictedBlastIds = [];
+    this.lastAimLockBlockId = null;
     this.stateMachine.transition('RUNNING');
-    this.loop.setSpeedMultiplier(this.userSpeedMult);
+    this.applySpeedMultiplier(this.userSpeedMult);
     this.lastProgressRunS = 0;
     this.cinematicTimerS = 0;
     this.shot1CascadeStep = 0;
@@ -1805,6 +2100,9 @@ class RicochetMinerApp {
     this.victorySlowMoTimer = 0;
     this.pendingVictoryTier = null;
     this.magPulseCooldownS = 0;
+    this.magPulseBufferTimerS = 0;
+    this.magPulseBufferTarget = undefined;
+    this.runEndSettleTimerS = -1;
     this.overclockCharges = 1;
     this.overclockTimerS = 0;
     this.overclockBreakCounter = 0;
@@ -1833,9 +2131,26 @@ class RicochetMinerApp {
     if (newBlade) this.celebrateNewBlade(totalOrbs);
   }
 
-  /** New-player focus window: only the core game (see FirstSession.FOCUS_S). */
+  /** New-player focus window: lifts after FOCUS_S, Biome 2 unlock, or 6 completed runs. */
   private inFocus(): boolean {
-    return this.firstSession.isFocus(this.monetization.getSessionElapsedS());
+    return this.firstSession.isFocusForRun(
+      this.monetization.getSessionElapsedS(),
+      this.save.runsCompleted,
+      this.save.unlockedBiomeIndex
+    );
+  }
+
+  private syncMotionPrefs(): void {
+    const shakeOn = this.save.settings.screenShake !== false;
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const reduced = Boolean(this.save.settings.reducedMotion) || prefersReduced;
+    this.juice.setMotionPrefs(shakeOn, reduced);
+    if (typeof document !== 'undefined') {
+      document.documentElement.classList.toggle('rm-reduced-motion', reduced);
+    }
   }
 
   private focusUpgrades(): readonly UpgradeId[] | undefined {
@@ -1889,7 +2204,7 @@ class RicochetMinerApp {
     this.turretRecoil = 1;
     const baseR = this.economy.getEffectiveOrbRadius(this.save);
     const radius = this.isOverdriveRun ? baseR * 1.4 : baseR;
-    const bounces = this.economy.getEffectiveMaxBounces(this.save);
+    const bounces = this.economy.getEffectiveMaxBounces(this.save) + (this.currentAnomaly?.bonusBounces ?? 0);
     const damage = this.economy.getEffectiveDrillDamage(this.save) * (this.isOverdriveRun ? 1.5 : 1);
     const muzzle = getMuzzlePosition(
       PHYSICS_CONFIG.SHAFT_WIDTH * 0.5,
@@ -1964,6 +2279,28 @@ class RicochetMinerApp {
       this.persistSave(true);
     }
     if (this.juice.consumeHitStop(dt)) {
+      this.stepCoins(dt);
+
+    // Periodically compact offscreen dead non-portal blocks so entity scans stay bounded at any depth
+    if (++this.entityCompactCounter >= 60) {
+      this.entityCompactCounter = 0;
+      const pruneAboveY = this.cameraY - 360;
+      let write = 0;
+      for (let i = 0; i < this.entities.length; i++) {
+        const e = this.entities[i];
+        const keep =
+          e.alive ||
+          e.y + e.height >= pruneAboveY ||
+          e.kind === 'portal_entry' ||
+          e.kind === 'portal_exit';
+        if (keep) {
+          this.entities[write++] = e;
+        }
+      }
+      this.entities.length = write;
+    }
+      this.particles.update(dt);
+      this.floatingText.update(dt);
       this.juice.update(dt);
       return;
     }
@@ -1989,6 +2326,15 @@ class RicochetMinerApp {
 
     if (this.magPulseCooldownS > 0) {
       this.magPulseCooldownS = Math.max(0, this.magPulseCooldownS - simDt);
+    }
+    if (this.magPulseBufferTimerS > 0) {
+      this.magPulseBufferTimerS = Math.max(0, this.magPulseBufferTimerS - dt);
+      if (this.magPulseCooldownS <= 0 && this.magPulseBufferTimerS > 0) {
+        const bufferedTarget = this.magPulseBufferTarget;
+        this.magPulseBufferTimerS = 0;
+        this.magPulseBufferTarget = undefined;
+        this.activateMagPulse(bufferedTarget);
+      }
     }
     if (this.frenzyTimerS > 0) {
       this.frenzyTimerS = Math.max(0, this.frenzyTimerS - simDt);
@@ -2119,7 +2465,12 @@ class RicochetMinerApp {
 
     if (anyAlive) {
       const targetCamY = Math.max(0, lowestY - PHYSICS_CONFIG.CAMERA_LOOKAHEAD_Y);
-      this.cameraY += (targetCamY - this.cameraY) * Math.min(1, dt * 6);
+      const camDelta = targetCamY - this.cameraY;
+      if (camDelta >= 0) {
+        this.cameraY += camDelta * Math.min(1, dt * 7);
+      } else if (camDelta < -18) {
+        this.cameraY += (camDelta + 18) * Math.min(1, dt * 2.0);
+      }
       const bottomRow = Math.ceil((this.cameraY + 1200) / PHYSICS_CONFIG.TILE_SIZE);
       this.generator.ensureChunksUpToRow(bottomRow, this.entities);
 
@@ -2127,6 +2478,18 @@ class RicochetMinerApp {
       const orbDepth = baseDepth + (lowestY / PHYSICS_CONFIG.TILE_SIZE) * PHYSICS_CONFIG.METERS_PER_ROW;
       if (orbDepth > this.runMaxDepthM) {
         this.runMaxDepthM = orbDepth;
+        const liveBiome = BiomeTheme.getBiomeAtDepth(orbDepth);
+        if (liveBiome.index > this.lastAnnouncedBiomeIdx && liveBiome.index <= this.save.unlockedBiomeIndex) {
+          this.lastAnnouncedBiomeIdx = liveBiome.index;
+          this.audio.playBiomeUnlock();
+          this.hud.showToast(
+            i18n
+              .t('entering_biome_fmt')
+              .replace('{biome}', i18n.t(liveBiome.nameKey as TranslationKey))
+              .replace('{mult}', String(liveBiome.coinMultiplier)),
+            2400
+          );
+        }
       }
       if (orbDepth > this.save.maxDepthMeters) {
         const remaining = this.firstSession.isActive()
@@ -2137,15 +2500,85 @@ class RicochetMinerApp {
       }
     }
 
-    // Update coins (fountain pop -> magnetic wake / passive orb vacuum -> top-left coin HUD pill)
+    this.stepCoins(dt);
+
+    // Periodically compact offscreen dead non-portal blocks so entity scans stay bounded at any depth
+    if (++this.entityCompactCounter >= 60) {
+      this.entityCompactCounter = 0;
+      const pruneAboveY = this.cameraY - 360;
+      let write = 0;
+      for (let i = 0; i < this.entities.length; i++) {
+        const e = this.entities[i];
+        const keep =
+          e.alive ||
+          e.y + e.height >= pruneAboveY ||
+          e.kind === 'portal_entry' ||
+          e.kind === 'portal_exit';
+        if (keep) {
+          this.entities[write++] = e;
+        }
+      }
+      this.entities.length = write;
+    }
+
+    this.particles.update(simDt);
+    this.floatingText.update(simDt);
+    this.juice.update(simDt);
+    if (anyAlive) {
+      this.updateDeadTimeEscalation();
+    }
+
+    let anyFusingTnt = false;
+    for (let i = 0; i < this.entities.length; i++) {
+      const b = this.entities[i];
+      if (b.alive && (b.tntFuseTimer ?? 0) > 0) {
+        anyFusingTnt = true;
+        break;
+      }
+    }
+
+    if (this.pendingVictoryTier !== null && this.victorySlowMoTimer <= 0) {
+      this.runEndSettleTimerS = -1;
+      this.finishRun();
+    } else if (!anyAlive && this.pendingVolleyOrbs <= 0 && this.victorySlowMoTimer <= 0 && !anyFusingTnt) {
+      if (this.runEndSettleTimerS < 0) {
+        this.runEndSettleTimerS = 0.35;
+        for (let i = 0; i < this.coins.length; i++) {
+          const c = this.coins[i];
+          if (c.alive) {
+            c.magnetized = true;
+            c.life = Math.min(c.life, 1.35);
+          }
+        }
+      } else {
+        this.runEndSettleTimerS -= dt;
+      }
+      if (this.runEndSettleTimerS <= 0) {
+        this.runEndSettleTimerS = -1;
+        this.finishRun();
+      }
+    }
+  }
+
+  private stepCoins(dt: number): void {
     const wakeStacks = this.artifacts.getStack('magnetic_wake');
     const passiveMagnetBoost =
       this.skins.getEquippedSkin(this.save).passiveId === 'midas_magnetism' ? 1.4 : 1.0;
     const orbMagnetR = (58 + wakeStacks * 55) * passiveMagnetBoost;
     const orbMagnetRSq = orbMagnetR * orbMagnetR;
 
-    const magnetTargetX = 56;
-    const magnetTargetY = this.cameraY + 26;
+    let magnetTargetX = 56;
+    let magnetTargetY = this.cameraY + 26;
+    const coinRect = this.hud.getCoinsPillRect();
+    if (coinRect && coinRect.width > 0) {
+      const worldPt = this.viewport.clientToWorld(
+        coinRect.left + coinRect.width * 0.5,
+        coinRect.top + coinRect.height * 0.5,
+        this.cameraY
+      );
+      magnetTargetX = Math.max(-440, Math.min(PHYSICS_CONFIG.SHAFT_WIDTH + 200, worldPt.x));
+      magnetTargetY = worldPt.y;
+    }
     for (let i = 0; i < this.coins.length; i++) {
       const c = this.coins[i];
       if (!c.alive) continue;
@@ -2166,13 +2599,15 @@ class RicochetMinerApp {
         c.alive = false;
         continue;
       }
-      if (c.magnetized && c.life <= 0.48) {
+      if (c.magnetized && c.life <= 1.38) {
         const dx = magnetTargetX - c.x;
         const dy = magnetTargetY - c.y;
         const dist = Math.hypot(dx, dy);
-        if (dist < 22) {
+        if (dist < 24) {
           c.alive = false;
           this.particles.emitBurst(c.x, c.y, 2, '#fde047', 20, 60, 2.5, 0.16);
+          this.hud.pulseCoinsPill(180);
+          this.audio.playCoinCollectTick(c.x);
           continue;
         }
         const pullT = Math.min(1, dt * 16);
@@ -2186,20 +2621,6 @@ class RicochetMinerApp {
       c.x += c.vx * dt;
       c.y += c.vy * dt;
     }
-
-    this.particles.update(simDt);
-    this.floatingText.update(simDt);
-    this.juice.update(simDt);
-    if (anyAlive) {
-      this.updateDeadTimeEscalation();
-    }
-
-    if (
-      (this.pendingVictoryTier !== null && this.victorySlowMoTimer <= 0) ||
-      (!anyAlive && this.pendingVolleyOrbs <= 0 && this.victorySlowMoTimer <= 0)
-    ) {
-      this.finishRun();
-    }
   }
 
   private finishRun(): void {
@@ -2207,7 +2628,7 @@ class RicochetMinerApp {
     this.audio.setMusicHype(false);
     const wasGoldRush = this.isGoldRushRun;
     this.isGoldRushRun = false;
-    this.loop.setSpeedMultiplier(1);
+    this.applySpeedMultiplier(1);
     PlatformSDK.gameplayStop();
     if (this.save.runsCompleted === 0 && this.runCoins < FIRST_RUN_PAYOUT_FLOOR) {
       // Guarantee the very first run always affords the first upgrade
@@ -2219,6 +2640,7 @@ class RicochetMinerApp {
       this.hud.showToast(`${i18n.t('first_dig_bonus')} +${bonus}`, 1800);
     }
     this.save.runsCompleted += 1;
+    this.syncAndroidBottomBanner();
     this.save.stats.runsCompleted += 1;
     this.retention.recordQuestProgress(this.save, 'runsCompleted', 1);
 
@@ -2300,6 +2722,8 @@ class RicochetMinerApp {
     const showSummary = () => {
       this.summary.show({
         coinsEarned: this.runCoins,
+        coinsWallet: this.save.coins,
+        shardsWallet: this.save.shards,
         maxDepthMeters: this.runMaxDepthM,
         isNewBest: this.runMaxDepthM > this.runStartBestDepthM && this.runMaxDepthM > 5,
         affordableUpgradeCount: affordableCount,
@@ -2309,8 +2733,14 @@ class RicochetMinerApp {
         currentAscensionTier: this.save.ascensionTier,
         onRelaunch: () => this.prepareNextRun(),
         onOpenShop: () => this.openShop(),
+        onSummaryTick: (p) => this.audio.playSummaryTick(p),
         nextGoal: computeNextGoal(this.save, this.economy),
         retention: this.buildRetentionLines(),
+        highlights: {
+          blocksSmashed: this.runBlocksSmashed,
+          maxCombo: this.runMaxCombo,
+          tntCount: this.runTntCount,
+        },
         quick: {
           getChips: () => pickQuickUpgrades(this.save, this.economy, 3, this.focusUpgrades()),
           onBuy: (id) => this.quickBuy(id),
@@ -2373,6 +2803,7 @@ class RicochetMinerApp {
       // so a best alone no longer forces the full summary.
       const coinsText = i18n.t('coins_toast_fmt').replace('{n}', formatCompact(this.runCoins));
       this.hud.showToast(isNewBest ? `${coinsText} · ${i18n.t('new_best_badge')}` : coinsText, 1300);
+      this.skipNextMidgameBreak = false;
       void this.prepareNextRun();
       return;
     }
@@ -2380,24 +2811,39 @@ class RicochetMinerApp {
     const unlockData = this.pendingBiomeUnlock;
     this.pendingBiomeUnlock = null;
     if (unlockData) {
+      this.skipNextMidgameBreak = false;
       const unlockedSpec = BIOMES[unlockData.biomeIndex];
       if (unlockedSpec) {
         this.audio.playBiomeUnlock();
+        const biomeBonusCoins = Math.max(150, Math.round(250 * unlockedSpec.coinMultiplier));
         this.retentionModals.showBiomeUnlockModal(
           i18n.t(unlockedSpec.nameKey as TranslationKey),
           unlockedSpec.coinMultiplier,
           unlockData.unlockedSkinNames,
-          showSummary
+          showSummary,
+          {
+            bonusCoins: biomeBonusCoins,
+            onClaim: async () => {
+              const res = await this.monetization.showRewardedInterstitial('rv_biome_bonus');
+              if (res.rewarded) {
+                this.save.shards += AD_CONFIG.RV_FREE_SHARDS_AMOUNT;
+                this.save.coins += biomeBonusCoins;
+                this.save.totalCoinsEarned += biomeBonusCoins;
+                this.audio.playShardReroll();
+                this.persistSave();
+                return true;
+              }
+              this.showAdFailureToast(res.reason);
+              return false;
+            },
+          }
         );
         return;
       }
     }
-    showSummary();
-  }
 
-  private async prepareNextRun(): Promise<void> {
-    PlatformSDK.clearAllBanners();
     const shouldTryMidgame =
+      !this.save.adsRemoved &&
       !this.skipNextMidgameBreak &&
       this.runElapsedS >= AD_CONFIG.MIDGAME_MIN_RUN_S &&
       PlatformSDK.canShowRewardedAds() &&
@@ -2405,11 +2851,39 @@ class RicochetMinerApp {
     this.skipNextMidgameBreak = false;
     if (shouldTryMidgame) {
       this.hud.showToast(i18n.t('short_break'), 500);
-      await new Promise((r) => setTimeout(r, AD_CONFIG.PRE_AD_CUE_S * 1000));
-      await this.monetization.tryShowMidgameAd();
+      window.setTimeout(async () => {
+        if (this.stateMachine.state !== 'RUN_SUMMARY') return;
+        await this.monetization.tryShowMidgameAd();
+        if (this.stateMachine.state === 'RUN_SUMMARY') {
+          showSummary();
+        }
+      }, AD_CONFIG.PRE_AD_CUE_S * 1000);
+      return;
     }
+    showSummary();
+  }
+
+  private async prepareNextRun(): Promise<void> {
+    if (!isAndroidBuild() || this.save.adsRemoved || this.save.runsCompleted < 1) {
+      PlatformSDK.clearAllBanners();
+    } else {
+      this.syncAndroidBottomBanner();
+    }
+    this.skipNextMidgameBreak = false;
     this.resetShaft();
     this.resumeToAiming();
+  }
+
+  private applyAdsRemovedPurchase(showToast: boolean = true): void {
+    this.save.adsRemoved = true;
+    PlatformSDK.getAdapter().setAdsSuppressed?.(true);
+    PlatformSDK.clearAllBanners();
+    this.audio.playFanfare();
+    this.fireHaptic('success');
+    this.persistSave(true);
+    if (showToast) {
+      this.hud.showToast(i18n.t('ads_removed_toast'), 2800);
+    }
   }
 
   private openShop(initialTab: 'upgrades' | 'skins' = 'upgrades', returnToTitle: boolean = false): void {
@@ -2438,10 +2912,14 @@ class RicochetMinerApp {
       );
     };
 
-    const shopCallbacks = {
+    const shopCallbacks: import('./ui/ShopOverlay').ShopCallbacks = {
+      canOfferFreeShards:
+        !this.firstSession.isQuiet(this.monetization.getSessionElapsedS()) &&
+        this.monetization.canOfferFreeShards(this.save.runsCompleted),
       onBuyUpgrade: (id: UpgradeId) => {
         if (this.economy.buyUpgrade(this.save, id)) {
           this.audio.playUpgrade();
+          this.fireHaptic('light');
           this.persistSave();
           refresh();
         }
@@ -2452,6 +2930,19 @@ class RicochetMinerApp {
           this.monetization.markFreeUpgradeOffered(this.save.runsCompleted);
           this.economy.grantFreeUpgrade(this.save, id);
           this.audio.playUpgrade();
+          this.persistSave();
+          refresh();
+        } else {
+          this.showAdFailureToast(res.reason);
+        }
+      },
+      onFreeShardsAd: async () => {
+        const res = await this.monetization.showRewarded('rv_free_shards');
+        if (res.rewarded) {
+          this.monetization.markFreeShardsOffered(this.save.runsCompleted);
+          shopCallbacks.canOfferFreeShards = false;
+          this.save.shards += AD_CONFIG.RV_FREE_SHARDS_AMOUNT;
+          this.audio.playShardReroll();
           this.persistSave();
           refresh();
         } else {
@@ -2472,6 +2963,15 @@ class RicochetMinerApp {
           refresh();
         }
       },
+      onUnlockSkinShards: (skinId: string) => {
+        if (this.skins.unlockWithShards(this.save, skinId)) {
+          this.audio.playShardReroll();
+          this.persistSave();
+          refresh();
+        }
+      },
+      getBuildSummary: () =>
+        computeRigBuildSummary(this.save, this.artifacts, this.skins.getEquippedSkin(this.save)),
       onUnlockSkinAd: async (skinId: string) => {
         const res = await this.monetization.showRewarded('rv_skin_progress');
         if (res.rewarded) {
@@ -2501,8 +3001,24 @@ class RicochetMinerApp {
           this.resumeToAiming();
         }
       },
+      removeAds: isAndroidBuild() && !this.save.adsRemoved
+        ? {
+            visible: true,
+            priceString: BillingService.getCachedPriceString(),
+            onPurchase: async () => {
+              const res = await BillingService.purchaseRemoveAds();
+              if (res.purchased || res.alreadyOwned) {
+                this.applyAdsRemovedPurchase(true);
+                refresh();
+              } else if (!res.canceled) {
+                this.hud.showToast(i18n.t('purchase_failed_toast'), 2200);
+              }
+            },
+          }
+        : undefined,
     };
 
+    this.hud.hideToast();
     this.shop.focusUpgrades = this.focusUpgrades() ?? null;
     this.shop.open(
       this.save,
@@ -2513,12 +3029,23 @@ class RicochetMinerApp {
       shopCallbacks,
       initialTab
     );
+    if (isAndroidBuild() && !this.save.adsRemoved) {
+      void BillingService.getRemoveAdsInfo().then((info) => {
+        if (info.owned && !this.save.adsRemoved) {
+          this.applyAdsRemovedPurchase(true);
+        } else if (shopCallbacks.removeAds && info.priceString !== shopCallbacks.removeAds.priceString) {
+          shopCallbacks.removeAds.priceString = info.priceString;
+        }
+        refresh();
+      });
+    }
   }
 
   private openAchievements(fromTitle: boolean): void {
     if (!fromTitle) {
       PlatformSDK.gameplayStop();
     }
+    this.hud.hideToast();
     this.stateMachine.transition('SHOP');
     this.audio.playModalOpen();
     this.achievementsModal.open(
@@ -2586,11 +3113,26 @@ class RicochetMinerApp {
   }
 
   private showTitleScreen(): void {
+    this.hud.hideToast();
     this.ftue.setVisible(false);
+    const biome = BIOMES[this.save.selectedBiomeIndex] ?? BIOMES[0];
+    const affordableUpgrades = UPGRADES.filter((u) => this.economy.canAfford(this.save, u.id)).length;
+    const hasClaimableQuests =
+      this.save.dailyQuests.quests.some((q) => !q.claimed && q.progress >= q.target) ||
+      (this.save.dailyQuests.quests.length > 0 &&
+        this.save.dailyQuests.quests.every((q) => q.claimed) &&
+        !this.save.dailyQuests.megaChestClaimed);
+
     this.titleOverlay.show({
       logoUrl: this.renderer.getLogoEmblemUrl(),
+      coins: this.save.coins,
+      shards: this.save.shards,
       bestDepthMeters: this.save.maxDepthMeters,
+      biomeName: i18n.t(biome.nameKey as TranslationKey),
       ascensionTier: this.save.ascensionTier,
+      affordableUpgrades,
+      hasClaimableQuests,
+      canClaimStreak: !this.save.loginStreak.claimedToday,
       hasUnclaimedFeats: this.progression.hasUnclaimedFeats(this.save),
       muted: this.audio.isMuted(),
       callbacks: {
@@ -2605,6 +3147,7 @@ class RicochetMinerApp {
             this.hasStartedGameplayOnce = true;
           }
           PlatformSDK.gameplayStart();
+          this.maybeAutoOpenDailyLogin();
         },
         onToggleMute: () => {
           this.audio.unlock();
@@ -2615,9 +3158,48 @@ class RicochetMinerApp {
         onOpenSettings: () => {
           this.openSettings(true);
         },
-        onOpenSkins: () => {
+        onOpenUpgrades: () => {
           this.titleOverlay.hideImmediate();
-          this.openShop('skins', true);
+          this.openShop('upgrades', true);
+        },
+        onOpenQuests: () => {
+          this.titleOverlay.hideImmediate();
+          this.stateMachine.transition('SHOP');
+          this.audio.playModalOpen();
+          this.retentionModals.showDailyQuests(
+            this.save,
+            this.retention,
+            (qId) => {
+              const reward = this.retention.claimQuest(this.save, qId);
+              if (reward > 0) {
+                this.audio.playUpgrade();
+                this.persistSave();
+              }
+            },
+            () => {
+              if (this.retention.claimMegaChest(this.save)) {
+                this.audio.playUpgrade();
+                this.persistSave();
+                this.retentionModals.hide();
+                this.stateMachine.transition('TITLE');
+                this.showTitleScreen();
+              }
+            },
+            () => {
+              this.stateMachine.transition('TITLE');
+              this.showTitleScreen();
+            }
+          );
+          this.retentionModals.appendNote(
+            i18n.t('resets_in_fmt').replace('{t}', formatCountdown(msUntilNextUtcDay(PlatformSDK.getServerTimeMs())))
+          );
+        },
+        onOpenStreak: () => {
+          this.titleOverlay.hideImmediate();
+          this.openDailyLogin(() => {
+            this.stateMachine.transition('TITLE');
+            this.showTitleScreen();
+          });
         },
         onOpenAchievements: () => {
           this.titleOverlay.hideImmediate();
@@ -2629,7 +3211,8 @@ class RicochetMinerApp {
 
   private openSettings(fromTitle: boolean): void {
     this.audio.playModalOpen();
-    this.settingsModal.open(this.save, i18n.getLocale(), {
+    const cachedPgs = PlayGamesService.getCachedStatus();
+    const settingsCallbacks: import('./ui/SettingsModal').SettingsCallbacks = {
       onToggleSfx: () => {
         this.save.settings.sfxMuted = !this.save.settings.sfxMuted;
         this.audio.setSfxMuted(this.save.settings.sfxMuted);
@@ -2655,6 +3238,72 @@ class RicochetMinerApp {
         this.save.settings.aimModeUserSet = true;
         this.ftue.setAimMode(this.save.settings.aimMode);
         this.persistSave();
+      },
+      onToggleScreenShake: () => {
+        this.save.settings.screenShake = this.save.settings.screenShake === false;
+        this.syncMotionPrefs();
+        this.persistSave();
+      },
+      onToggleReducedMotion: () => {
+        this.save.settings.reducedMotion = !this.save.settings.reducedMotion;
+        this.syncMotionPrefs();
+        this.persistSave();
+      },
+      onToggleHaptics: isAndroidBuild()
+        ? () => {
+            this.save.settings.haptics = this.save.settings.haptics === false;
+            this.fireHaptic('light');
+            this.persistSave();
+          }
+        : undefined,
+      onRestorePurchases: isAndroidBuild()
+        ? async () => {
+            const res = await BillingService.restoreRemoveAds();
+            if (res.owned) {
+              this.applyAdsRemovedPurchase(false);
+              this.hud.showToast(i18n.t('purchases_restored_toast'), 2200);
+            } else {
+              this.hud.showToast(i18n.t('purchases_none_toast'), 2000);
+            }
+          }
+        : undefined,
+      cloudSave: isAndroidBuild()
+        ? {
+            configured: cachedPgs.configured,
+            signedIn: cachedPgs.signedIn,
+            playerName: cachedPgs.playerName,
+            onSyncOrSignIn: async () => {
+              let status = await PlayGamesService.getStatus();
+              if (status.configured && !status.signedIn) {
+                status = await PlayGamesService.signIn();
+              }
+              if (status.signedIn && status.playerName) {
+                this.playerName = status.playerName;
+              }
+              if (status.signedIn) {
+                const cloudRaw = await PlatformSDK.loadCloudData();
+                if (cloudRaw) {
+                  const cloudSave = parseAndMigrateSave(cloudRaw, PlatformSDK.getServerTimeMs());
+                  const merged = resolveSaveConflict(this.save, cloudSave);
+                  if (merged !== this.save) {
+                    this.adoptSave(merged);
+                    PlatformSDK.getAdapter().setAdsSuppressed?.(Boolean(this.save.adsRemoved));
+                  }
+                }
+              }
+              this.persistSave(true);
+              if (settingsCallbacks.cloudSave) {
+                settingsCallbacks.cloudSave.configured = status.configured;
+                settingsCallbacks.cloudSave.signedIn = status.signedIn;
+                settingsCallbacks.cloudSave.playerName = status.playerName;
+              }
+              this.hud.showToast(i18n.t('cloud_synced_toast'), 2000);
+            },
+          }
+        : undefined,
+      hasPrivacyOptions: PlatformSDK.getAdapter().hasPrivacyOptions?.() ?? false,
+      onShowPrivacyOptions: () => {
+        void PlatformSDK.getAdapter().showPrivacyOptions?.();
       },
       onSelectLocale: (locale: SupportedLocale) => {
         this.save.settings.localeOverride = locale;
@@ -2686,7 +3335,22 @@ class RicochetMinerApp {
           this.resumeToAiming();
         }
       },
-    });
+    };
+    this.hud.hideToast();
+    this.settingsModal.open(this.save, i18n.getLocale(), settingsCallbacks);
+    if (isAndroidBuild()) {
+      void PlayGamesService.getStatus().then((status) => {
+        if (status.signedIn && status.playerName) {
+          this.playerName = status.playerName;
+        }
+        if (settingsCallbacks.cloudSave) {
+          settingsCallbacks.cloudSave.configured = status.configured;
+          settingsCallbacks.cloudSave.signedIn = status.signedIn;
+          settingsCallbacks.cloudSave.playerName = status.playerName;
+        }
+        this.settingsModal.render(this.save, i18n.getLocale(), settingsCallbacks);
+      });
+    }
   }
 
   private returnToHome(): void {
@@ -2699,11 +3363,16 @@ class RicochetMinerApp {
     this.showTitleScreen();
   }
 
-  private render(rawDt: number): void {
+  private render(rawDt: number, alpha: number = 1): void {
     const focus = this.save.runsCompleted < FTUE_FOCUS_RUNS || this.inFocus();
     if (focus !== this.newPlayerFocus) {
+      const unlockedFullRig = this.newPlayerFocus === true && !focus;
       this.newPlayerFocus = focus;
       this.hud.setNewPlayerFocus(focus);
+      if (unlockedFullRig && this.save.runsCompleted >= FTUE_FOCUS_RUNS) {
+        this.hud.showToast(i18n.t('full_rig_online'), 3200);
+        this.audio.playFanfare();
+      }
     }
     const selectedBiome = this.progression.getSelectedBiome(this.save);
     const viewDepth =
@@ -2778,14 +3447,26 @@ class RicochetMinerApp {
       this.showBossIntro();
     }
 
+    const equippedSkin = this.skins.getEquippedSkin(this.save);
+    const rigSummary = computeRigBuildSummary(this.save, this.artifacts, equippedSkin);
+    const aimSummaryText = this.ftue.isVisible()
+      ? undefined
+      : i18n
+          .t('aim_stats_pill')
+          .replace('{blades}', String(rigSummary.blades))
+          .replace('{bounces}', String(rigSummary.bounces))
+          .replace('{dmg}', formatCompact(rigSummary.damage));
+
     this.hud.update({
       coins: this.save.coins,
+      shards: this.save.shards,
       depthMeters: currentDepth,
       biomeName: i18n.t(currentBiome.nameKey as TranslationKey),
       bouncesLeft: activeBounces,
       isTitle: this.stateMachine.state === 'TITLE',
       isRunning: this.stateMachine.state === 'RUNNING',
       isAiming: this.stateMachine.state === 'AIMING',
+      aimSummaryText,
       aimMode: this.save.settings.aimMode,
       muted: this.audio.isMuted(),
       speedMult: this.loop.getSpeedMultiplier(),
@@ -2826,14 +3507,52 @@ class RicochetMinerApp {
               countdown: formatCountdown(msUntilNextUtcDay(PlatformSDK.getServerTimeMs())),
             }
           : null,
+      anomaly: this.currentAnomaly
+        ? {
+            name: i18n.t(this.currentAnomaly.nameKey),
+            desc: i18n.t(this.currentAnomaly.descKey),
+            color: this.currentAnomaly.accentColor,
+          }
+        : null,
+      frenzyProgress:
+        this.canUseFrenzy() && this.stateMachine.state === 'RUNNING'
+          ? this.frenzyTimerS > 0
+            ? this.frenzyTimerS / FRENZY_MAX_S
+            : Math.min(
+                1,
+                this.frenzyHitTimes.length /
+                  Math.max(1, FRENZY_BASE_HITS + FRENZY_HITS_PER_BLADE * this.economy.getEffectiveMultiOrbCount(this.save))
+              )
+          : null,
+      frenzyActive: this.frenzyTimerS > 0,
     });
 
     this.updateSlamCoach();
+    const layoutBefore = this.viewport.getLayout();
+    if (layoutBefore.isPortrait) {
+      const clearY = this.hud.getStackClearY();
+      if (clearY > 0) this.viewport.setTopSafeOffset(clearY + 6);
+    }
     this.updateQuickDock();
     this.updateFrenzyOverlay();
     this.updateChainCounter(rawDt);
     this.checkDroneAnnouncement();
 
+    const cleaveRatio =
+      (PHYSICS_CONFIG.CLEAVE_RATIO / (this.overclockTimerS > 0 ? SKILL_CONFIG.OVERCLOCK_CLEAVE_BONUS : 1)) *
+      (equippedSkin.passiveId === 'precision_cleave' ? 0.85 : 1);
+    const previewDmg =
+      this.economy.getEffectiveDrillDamage(this.save) *
+      (this.overclockTimerS > 0 ? SKILL_CONFIG.OVERCLOCK_DAMAGE_MULT : 1) *
+      (this.frenzyTimerS > 0 ? 1.25 : 1) *
+      (this.isOverdriveRun ? 1.5 : 1);
+    const tntBlastRadiusPx =
+      calcTntRadiusPx(this.save.upgrades.orbsize) *
+      (1 + 0.2 * this.artifacts.getStack('prism_multiply') * this.economy.getRelicPotencyMult(this.save)) *
+      (this.currentAnomaly?.tntRadiusMult ?? 1);
+
+    const dprCap = this.resolution.getCap();
+    this.particles.setDensity(dprCap >= 1.5 ? 1.0 : dprCap > 1.05 ? 0.65 : 0.45);
     this.renderer.render(this.viewport.getLayout(), {
       bladePower: this.getBladePower(),
       cameraY: this.cameraY,
@@ -2847,6 +3566,11 @@ class RicochetMinerApp {
       turretRecoil: this.turretRecoil,
       heavyTurret: this.save.upgrades.damage > 5,
       overclockTimer: this.overclockTimerS,
+      frenzyActive: this.frenzyTimerS > 0,
+      effectiveOrbDamage: previewDmg,
+      cleaveRatio,
+      tntBlastRadiusPx,
+      passedRingIds: this.passedRingIds,
       magPulseShockwaves: this.magPulseShockwaves,
       lightningArcs: this.lightningArcs,
       drone: this.economy.isDroneUnlocked(this.save) ? { ...this.drone, active: true } : null,
@@ -2860,6 +3584,10 @@ class RicochetMinerApp {
       bullseyeActive: this.stateMachine.state === 'AIMING' || this.aimShot.isPending(),
       secondTargetedBlockId: this.secondTargetedBlockId,
       trajectoryBounceIdx: this.trajectoryBounceIdx,
+      firstBounceIsWall: this.firstBounceIsWall,
+      predictedBlastIds: this.predictedBlastIds,
+      bankShotLabel: i18n.t('bank_bonus').replace('{pct}', '25'),
+      blastLabel: i18n.t('blast_preview'),
       aimFeedback: this.aimFeedback,
       orbs: this.orbs,
       entities: this.entities,
@@ -2869,6 +3597,7 @@ class RicochetMinerApp {
       floatingText: this.floatingText,
       juice: this.juice,
       timeS: this.timeS + rawDt,
+      alpha,
     });
   }
 
@@ -2898,10 +3627,59 @@ class RicochetMinerApp {
   }
 
   private resumeToAiming(): void {
-    PlatformSDK.clearAllBanners();
+    if (!isAndroidBuild() || this.save.adsRemoved || this.save.runsCompleted < 1) {
+      PlatformSDK.clearAllBanners();
+    } else {
+      this.syncAndroidBottomBanner();
+    }
     this.stateMachine.transition('AIMING');
     if (this.hasStartedGameplayOnce) {
       PlatformSDK.gameplayStart();
+    }
+  }
+
+  private fireHaptic(kind: 'light' | 'medium' | 'heavy' | 'success'): void {
+    const enabled =
+      this.save.settings.haptics !== false && !Boolean(this.save.settings.reducedMotion);
+    triggerNativeHaptic(kind, enabled);
+  }
+
+  private syncAndroidBottomBanner(): void {
+    if (!isAndroidBuild() || this.save.adsRemoved) return;
+    if (this.save.runsCompleted >= 1 && PlatformSDK.canShowBanners()) {
+      PlatformSDK.requestBanner('android-bottom-dock');
+    }
+  }
+
+  private handleAndroidBack(): void {
+    const st = this.stateMachine.state;
+    if (st === 'RUN_SUMMARY') {
+      this.summary.hide();
+      void this.prepareNextRun();
+      return;
+    }
+    if (st === 'PERK_DRAFT' || st === 'AD_PAUSED' || st === 'BOOT') {
+      return;
+    }
+    const closeBtn = document.querySelector(
+      '.rm-modal-backdrop[style*="flex"] [data-act="close"], .rm-modal-backdrop[style*="flex"] [data-set="close"]'
+    ) as HTMLElement | null;
+    if (closeBtn) {
+      closeBtn.click();
+      return;
+    }
+    if (st === 'AIMING' || st === 'RUNNING' || st === 'PAUSED') {
+      this.togglePause();
+      return;
+    }
+    if (st === 'TITLE') {
+      const now = Date.now();
+      if (now - this.lastBackPressMs < 2000) {
+        void minimizeOrExitAndroidApp();
+      } else {
+        this.lastBackPressMs = now;
+        this.hud.showToast(i18n.t('exit_confirm_toast'), 1800);
+      }
     }
   }
 
@@ -2921,6 +3699,7 @@ class RicochetMinerApp {
     this.pausedFromState = st;
     this.stateMachine.transition('PAUSED');
     this.audio.playModalOpen();
+    this.hud.hideToast();
     PlatformSDK.gameplayStop();
     this.retentionModals.showPauseModal(
       () => this.togglePause(),

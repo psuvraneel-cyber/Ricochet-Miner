@@ -1,3 +1,4 @@
+import { AdMobAdapter } from './adapters/AdMobAdapter';
 import { CrazyGamesAdapter } from './adapters/CrazyGamesAdapter';
 import { GameDistributionAdapter } from './adapters/GameDistributionAdapter';
 import { MockAdapter } from './adapters/MockAdapter';
@@ -23,6 +24,7 @@ export interface IPortalAdapter {
   happytime(): void;
   showMidgameAd(): Promise<AdResult>;
   showRewardedAd(placementId: string): Promise<AdResult>;
+  showRewardedInterstitialAd?(placementId: string): Promise<AdResult>;
   requestBanner(containerId: string, size?: string): void;
   clearBanner(containerId: string): void;
   clearAllBanners?(): void;
@@ -40,6 +42,9 @@ export interface IPortalAdapter {
   isPlatformMuted?(): boolean;
   onPlatformMuteChange?(cb: (muted: boolean) => void): () => void;
   setAdCallbacks?(callbacks: { onAdStarted?: () => void; onAdEnded?: () => void }): void;
+  hasPrivacyOptions?(): boolean;
+  showPrivacyOptions?(): Promise<void>;
+  setAdsSuppressed?(suppressed: boolean): void;
 }
 
 export type AdLifecycleCallbacks = {
@@ -85,6 +90,8 @@ export class PlatformSDKManager {
         return new GameDistributionAdapter();
       case 'yandex':
         return new YandexGamesAdapter();
+      case 'android':
+        return new AdMobAdapter();
       case 'standalone':
         return new MockAdapter('standalone', false);
       default:
@@ -383,23 +390,38 @@ export class PlatformSDKManager {
   }
 
   async showRewardedAd(placementId: string): Promise<AdResult> {
+    return this.runRewardedFlow(() => this.adapter.showRewardedAd(placementId));
+  }
+
+  async showRewardedInterstitialAd(placementId: string): Promise<AdResult> {
+    if (!this.adapter.showRewardedInterstitialAd) {
+      return this.showRewardedAd(placementId);
+    }
+    return this.runRewardedFlow(() => this.adapter.showRewardedInterstitialAd!(placementId));
+  }
+
+  private async runRewardedFlow(showFn: () => Promise<AdResult>): Promise<AdResult> {
     if (this.playstate === 'AD_PAUSED') return { rewarded: false, reason: 'skipped' };
     if (!this.canShowRewardedAds()) return { rewarded: false, reason: 'adblock' };
     this.gameplayStop();
     this.playstate = 'AD_PAUSED';
     this.lifecycle.onBeforeAd();
     try {
-      const res = await this.adapter.showRewardedAd(placementId);
-      if (!res.rewarded && (res.reason === 'adblock' || res.reason === 'error')) {
+      const res = await showFn();
+      const persistentBlock =
+        res.reason === 'adblock' || (res.reason === 'error' && this.adapter.name !== 'android');
+      if (!res.rewarded && persistentBlock) {
         this.sessionAdsBlocked = true;
         this.rewardedAdsAvailable = false;
         this.emitAdAvailabilityChanged();
       }
       return res;
     } catch {
-      this.sessionAdsBlocked = true;
-      this.rewardedAdsAvailable = false;
-      this.emitAdAvailabilityChanged();
+      if (this.adapter.name !== 'android') {
+        this.sessionAdsBlocked = true;
+        this.rewardedAdsAvailable = false;
+        this.emitAdAvailabilityChanged();
+      }
       return { rewarded: false, reason: 'error' };
     } finally {
       this.playstate = 'IDLE';

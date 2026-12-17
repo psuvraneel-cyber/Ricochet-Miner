@@ -27,6 +27,14 @@ export interface Orb {
   portalCooldown: number;
   /** Bonus bounces already granted by bumpers this flight (capped to stop endless pinball). */
   bumperBonusGranted?: number;
+  /** Cumulative damage multiplier from passing through Power Rings this flight (starts at 1). */
+  damageMult?: number;
+  /** IDs of Power Rings already triggered by this orb (prevents multi-trigger on substeps). */
+  ringsPassed?: number[];
+  /** Number of bumper hits in this flight (triggers Bumper Nova every 3rd hit). */
+  bumperHitsInFlight?: number;
+  /** Remaining duration (s) of Mag-Pulse Slamsurge speed & +25% impact bonus. */
+  slamSurgeTimer?: number;
   isClone: boolean;
   isOverdrive: boolean;
   trail: Array<{ x: number; y: number }>;
@@ -51,6 +59,17 @@ export interface BlockEntity {
   depthMeters: number;
   biomeIndex: number;
   hitFlashTimer: number;
+  /** 0..1 visual impact recoil intensity (decays quickly). */
+  hitPunch?: number;
+  /** 0..1 bumper spring bounce pulse (decays smoothly). */
+  bumperPulse?: number;
+  /** Normalized impact push direction for block squash/recoil animation. */
+  hitDirX?: number;
+  hitDirY?: number;
+  /** Remaining fuse countdown (s) before an indirect chain-detonated TNT explodes. */
+  tntFuseTimer?: number;
+  /** Visual glow timer for Power Rings after an orb threads through. */
+  ringPulseTimer?: number;
   burnTimer?: number;
   burnDps?: number;
   vy?: number; // falling Boss Shards

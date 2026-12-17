@@ -185,4 +185,47 @@ describe('PhysicsEngine & AntiSoftlock', () => {
       }
     }
   });
+
+  it('charges at most one solid bounce across a two-block seam per substep and resets prevX/prevY on portal warp', () => {
+    const engine = new PhysicsEngine();
+    const mkBlock = (id: number, col: number, row: number): BlockEntity => ({
+      id,
+      kind: 'strata',
+      col,
+      row,
+      colSpan: 1,
+      x: col * PHYSICS_CONFIG.TILE_SIZE + 1,
+      y: row * PHYSICS_CONFIG.TILE_SIZE + 1,
+      width: PHYSICS_CONFIG.TILE_SIZE - 2,
+      height: PHYSICS_CONFIG.TILE_SIZE - 2,
+      radius: 0,
+      hp: 500,
+      maxHp: 500,
+      depthMeters: 10,
+      biomeIndex: 0,
+      hitFlashTimer: 0,
+      alive: true,
+    });
+    const left = mkBlock(200, 3, 5);
+    const right = mkBlock(201, 4, 5);
+    const seamX = 4 * PHYSICS_CONFIG.TILE_SIZE;
+    const orb = engine.createOrb(seamX, left.y - 20, Math.PI / 2, 16, 10, 10);
+    orb.vx = 0;
+    orb.vy = 600;
+    let hits = 0;
+    engine.setEvents({ onBlockHit: () => hits++ });
+    for (let i = 0; i < 6 && orb.vy > 0; i++) {
+      engine.step(PHYSICS_CONFIG.FIXED_DT, [orb], [left, right], 1, 1, 0);
+    }
+    expect(hits).toBe(1);
+    expect(orb.bouncesLeft).toBe(9);
+
+    // Portal warp resets prevX/prevY so interpolation never smears across the shaft
+    const entry: BlockEntity = { ...mkBlock(300, 1, 3), kind: 'portal_entry', width: 48, height: 48, radius: 20, hp: Infinity, maxHp: Infinity, portalTargetId: 301 };
+    const exit: BlockEntity = { ...mkBlock(301, 7, 10), kind: 'portal_exit', width: 48, height: 48, radius: 20, hp: Infinity, maxHp: Infinity };
+    const warpOrb = engine.createOrb(entry.x + 24, entry.y + 24, Math.PI / 2, 14, 8, 10);
+    engine.step(PHYSICS_CONFIG.FIXED_DT, [warpOrb], [entry, exit], 1, 1, 0);
+    expect(warpOrb.y).toBeGreaterThan(exit.y);
+    expect(Math.hypot(warpOrb.x - warpOrb.prevX, warpOrb.y - warpOrb.prevY)).toBeLessThan(20);
+  });
 });

@@ -22,11 +22,12 @@ export interface Particle {
   gravity: number;
 }
 
-const POOL_CAPACITY = 480;
+const POOL_CAPACITY = 720;
 
 export class ParticlePool {
   private pool: Particle[] = [];
   private cursor = 0;
+  private densityScale = 1;
 
   constructor() {
     for (let i = 0; i < POOL_CAPACITY; i++) {
@@ -52,6 +53,11 @@ export class ParticlePool {
     }
   }
 
+  /** Scales particle burst emission density (e.g. 1.0 @>=1.5x, 0.65 @1.25x, 0.45 @1.0x). */
+  setDensity(scale: number): void {
+    this.densityScale = Math.max(0.35, Math.min(1, scale));
+  }
+
   emitBurst(
     x: number,
     y: number,
@@ -65,11 +71,12 @@ export class ParticlePool {
     additive: boolean = false,
     spriteKey?: string
   ): void {
-    for (let i = 0; i < count; i++) {
+    const scaledCount = count <= 1 ? count : Math.max(1, Math.round(count * this.densityScale));
+    for (let i = 0; i < scaledCount; i++) {
       const p = this.pool[this.cursor];
       this.cursor = (this.cursor + 1) % POOL_CAPACITY;
 
-      const angle = (Math.PI * 2 * i) / Math.max(1, count) + (Math.random() - 0.5) * 0.6;
+      const angle = (Math.PI * 2 * i) / Math.max(1, scaledCount) + (Math.random() - 0.5) * 0.6;
       const speed = speedMin + Math.random() * (speedMax - speedMin);
       p.active = true;
       p.kind = kind;
@@ -110,11 +117,12 @@ export class ParticlePool {
     kind: ParticleKind = 'spark',
     additive: boolean = true
   ): void {
-    for (let i = 0; i < count; i++) {
+    const scaledCount = count <= 1 ? count : Math.max(1, Math.round(count * this.densityScale));
+    for (let i = 0; i < scaledCount; i++) {
       const p = this.pool[this.cursor];
       this.cursor = (this.cursor + 1) % POOL_CAPACITY;
 
-      const t = count > 1 ? i / (count - 1) - 0.5 : 0;
+      const t = scaledCount > 1 ? i / (scaledCount - 1) - 0.5 : 0;
       const angle = angleRad + t * spreadRad + (Math.random() - 0.5) * 0.2;
       const speed = speedMin + Math.random() * (speedMax - speedMin);
       p.active = true;
@@ -181,6 +189,59 @@ export class ParticlePool {
     this.emitBurst(x, y, count, color, 30, 110, 9.5, 0.55, 'smoke', false);
   }
 
+  emitRingSparks(x: number, y: number, radius: number, count: number, color: string = '#67e8f9'): void {
+    for (let i = 0; i < count; i++) {
+      const p = this.pool[this.cursor];
+      this.cursor = (this.cursor + 1) % POOL_CAPACITY;
+      const a = (Math.PI * 2 * i) / Math.max(1, count) + (Math.random() - 0.5) * 0.25;
+      const sp = 120 + Math.random() * 140;
+      p.active = true;
+      p.kind = 'spark';
+      p.additive = true;
+      p.spriteKey = undefined;
+      p.x = x + Math.cos(a) * radius;
+      p.y = y + Math.sin(a) * radius;
+      p.vx = Math.cos(a) * sp;
+      p.vy = Math.sin(a) * sp;
+      p.size = 3.6 + Math.random() * 1.4;
+      p.rotation = a;
+      p.vr = 0;
+      p.drag = 0.94;
+      p.color = color;
+      p.alpha = 1;
+      p.life = 0.34;
+      p.maxLife = 0.34;
+      p.gravity = 80;
+    }
+  }
+
+  emitConfetti(x: number, y: number, count: number = 22): void {
+    const palette = ['#fde047', '#38bdf8', '#fb923c', '#e879f9', '#4ade80'];
+    for (let i = 0; i < count; i++) {
+      const p = this.pool[this.cursor];
+      this.cursor = (this.cursor + 1) % POOL_CAPACITY;
+      const a = -Math.PI * 0.5 + (Math.random() - 0.5) * Math.PI * 1.4;
+      const sp = 140 + Math.random() * 260;
+      p.active = true;
+      p.kind = 'confetti';
+      p.additive = false;
+      p.spriteKey = undefined;
+      p.x = x;
+      p.y = y;
+      p.vx = Math.cos(a) * sp;
+      p.vy = Math.sin(a) * sp - 40;
+      p.size = 5 + Math.random() * 3.5;
+      p.rotation = Math.random() * Math.PI * 2;
+      p.vr = (Math.random() - 0.5) * 18;
+      p.drag = 0.97;
+      p.color = palette[i % palette.length];
+      p.alpha = 1;
+      p.life = 0.85 + Math.random() * 0.35;
+      p.maxLife = p.life;
+      p.gravity = 360;
+    }
+  }
+
   update(dt: number): void {
     for (let i = 0; i < POOL_CAPACITY; i++) {
       const p = this.pool[i];
@@ -217,7 +278,6 @@ export class ParticlePool {
         const chunkImg = p.spriteKey
           ? sharedSpriteAtlas.getChunkSprite(p.spriteKey as ChunkSpriteKey)
           : null;
-        ctx.save();
         ctx.translate(p.x, p.y);
         ctx.rotate(p.rotation);
         if (chunkImg) {
@@ -236,7 +296,8 @@ export class ParticlePool {
           ctx.lineWidth = 1;
           ctx.stroke();
         }
-        ctx.restore();
+        ctx.rotate(-p.rotation);
+        ctx.translate(-p.x, -p.y);
       }
     }
 
@@ -253,12 +314,12 @@ export class ParticlePool {
             ? 0.55 + progress * 0.85
             : 0.75 + progress * 0.45;
           const drawSize = p.size * expand;
-          ctx.save();
           ctx.globalAlpha = Math.min(1, p.alpha * 1.1);
           ctx.translate(p.x, p.y);
           ctx.rotate(p.rotation);
           ctx.drawImage(vfxImg, -drawSize * 0.5, -drawSize * 0.5, drawSize, drawSize);
-          ctx.restore();
+          ctx.rotate(-p.rotation);
+          ctx.translate(-p.x, -p.y);
           continue;
         }
       }

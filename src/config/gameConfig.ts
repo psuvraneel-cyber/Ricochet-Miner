@@ -35,7 +35,9 @@ export type EntityKind =
   | 'pickup_magnet'
   | 'pickup_overclock'
   | 'boss_shard'
-  | 'goblin';
+  | 'goblin'
+  | 'power_ring'
+  | 'geode';
 
 export type BladePassiveId =
   | 'precision_cleave'
@@ -129,13 +131,13 @@ export const PHYSICS_CONFIG = {
   MUZZLE_PIVOT_OFFSET_Y: -22,
   MUZZLE_LENGTH: 58,
   LAUNCH_SPEED: 920,
-  GRAVITY: 480,
+  GRAVITY: 560,
   MIN_AIM_DEG: 12,
   MAX_AIM_DEG: 168,
   RESTITUTION_BLOCK: 0.96,
   RESTITUTION_BUMPER: 1.25,
   MAX_ORB_SPEED: 1450,
-  MIN_ORB_SPEED: 420,
+  MIN_ORB_SPEED: 340,
   WALL_BOUNCE_COST: 0.5,
   BLOCK_BOUNCE_COST: 1,
   CLEAVE_RATIO: 3.5,
@@ -181,6 +183,10 @@ export const ENTITY_STATS: Record<
   boss_shard: { hpMult: 0.35, coinMult: 1.5 },
   // Treasure Goblin: caught by any blade touch, pays a jackpot
   goblin: { hpMult: 0.35, coinMult: 40 },
+  // Pass-through Power Ring: supercharges orb damage & speed without spending bounces
+  power_ring: { hpMult: Number.POSITIVE_INFINITY, coinMult: 0.4 },
+  // Crystal Geode: shatters into 4 homing crystal bolts + big ore payout
+  geode: { hpMult: 1.75, coinMult: 5.0 },
 };
 
 /** Treasure Goblin surprise event tuning. */
@@ -247,7 +253,7 @@ export const MAX_VAULT_DRAFTS_PER_RUN = 1;
 /** First-minute focus: secondary HUD buttons stay hidden until this many runs are completed. */
 export const FTUE_FOCUS_RUNS = 2;
 /** The run summary's "come back tomorrow" strip appears from this many completed runs. */
-export const RETENTION_STRIP_MIN_RUNS = 3;
+export const RETENTION_STRIP_MIN_RUNS = 2;
 
 /** Upgrade a brand-new player is pointed at on the first run summary (or null for none). */
 export function firstUpgradeGuide(

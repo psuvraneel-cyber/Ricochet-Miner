@@ -1,4 +1,5 @@
 import {
+  BIOMES,
   PHYSICS_CONFIG,
   getMuzzlePosition,
   type BiomeSpec,
@@ -28,6 +29,11 @@ export interface RenderSceneState {
   turretRecoil?: number;
   heavyTurret?: boolean;
   overclockTimer?: number;
+  frenzyActive?: boolean;
+  effectiveOrbDamage?: number;
+  cleaveRatio?: number;
+  tntBlastRadiusPx?: number;
+  passedRingIds?: number[];
   magPulseShockwaves?: Array<{ x: number; y: number; radius: number; maxRadius: number; alpha: number }>;
   lightningArcs?: Array<{ x1: number; y1: number; x2: number; y2: number; alpha: number }>;
   drone?: CompanionDroneState | null;
@@ -39,6 +45,10 @@ export interface RenderSceneState {
   targetedBlockId?: number | null;
   secondTargetedBlockId?: number | null;
   trajectoryBounceIdx?: number;
+  firstBounceIsWall?: boolean;
+  predictedBlastIds?: number[];
+  bankShotLabel?: string;
+  blastLabel?: string;
   /** Bullseye Crystal (aim bonus target) and whether it can still pay out this launch. */
   bullseyeId?: number | null;
   bullseyeActive?: boolean;
@@ -51,12 +61,23 @@ export interface RenderSceneState {
   floatingText: FloatingTextPool;
   juice: JuiceSystem;
   timeS: number;
+  /** Fixed-timestep render interpolation factor [0..1]. */
+  alpha?: number;
 }
 
 export class Renderer {
   private ctx: CanvasRenderingContext2D;
   private atlas: SpriteAtlas = sharedSpriteAtlas;
   private lastFrameMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  private currentScale = 1;
+  private vignetteCacheKey = '';
+  private vignetteCanvas: HTMLCanvasElement | null = null;
+  private readonly trailPtsX = new Float64Array(32);
+  private readonly trailPtsY = new Float64Array(32);
+  private readonly trailLeftX = new Float64Array(32);
+  private readonly trailLeftY = new Float64Array(32);
+  private readonly trailRightX = new Float64Array(32);
+  private readonly trailRightY = new Float64Array(32);
 
   constructor(canvas: HTMLCanvasElement) {
     const ctx = canvas.getContext('2d', { alpha: false });
@@ -83,6 +104,7 @@ export class Renderer {
 
     const ctx = this.ctx;
     const { cssWidth, cssHeight, dpr, scale, shaftX, topOffsetPx } = layout;
+    this.currentScale = scale;
     const snapCamY = Math.round(scene.cameraY * scale) / scale;
     const viewDepth =
       scene.baseDepthMeters +
@@ -92,9 +114,9 @@ export class Renderer {
     ctx.save();
     ctx.scale(dpr, dpr);
     ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
+    ctx.imageSmoothingQuality = layout.isPortrait && dpr > 1.25 ? 'low' : 'high';
 
-    // 1. Subterranean Desktop Flanks (env_rock_flank.webp tiled at 0.65x parallax)
+    // 1. Subterranean Desktop Flanks (env_rock_flank.webp tiled seamlessly at 0.65x parallax)
     this.renderRockFlanks(
       ctx,
       cssWidth,
@@ -106,7 +128,8 @@ export class Renderer {
       scale,
       biome,
       layout.isPortrait,
-      topOffsetPx
+      topOffsetPx,
+      scene.timeS
     );
 
     // 2. Shaft World Transform (supports top HUD clearance & micro zoom-punch)
@@ -133,12 +156,24 @@ export class Renderer {
     ctx.scale(scale, scale);
     ctx.translate(0, -snapCamY);
 
-    // Inner shaft depth + volumetric sunbeams
-    this.renderShaftInterior(ctx, viewWorldTop, viewWorldH, biome, scene.timeS);
+    // Inner shaft depth, smooth biome blend, parallax strata & volumetric sunbeams
+    this.renderShaftInterior(
+      ctx,
+      viewWorldTop,
+      viewWorldH,
+      scene.baseDepthMeters,
+      biome,
+      scene.timeS,
+      Boolean(scene.frenzyActive)
+    );
 
-    // Entities (WebP sprites + dynamic effects)
     const minVisibleY = viewWorldTop - 90;
     const maxVisibleY = snapCamY + cssHeight / scale + 90;
+
+    // Subtle warp portal trajectories when entry/exit are near viewport
+    this.renderPortalLinks(ctx, scene.entities, minVisibleY, maxVisibleY, scene.timeS);
+
+    // Entities (WebP sprites + dynamic effects)
     for (let i = 0; i < scene.entities.length; i++) {
       const block = scene.entities[i];
       if (!block.alive) continue;
@@ -154,6 +189,9 @@ export class Renderer {
       );
     }
 
+    // Boss Gate Barrier Energy Tethers linking live cores
+    this.renderBossBarrierTethers(ctx, scene.entities, minVisibleY, maxVisibleY, scene.timeS, Boolean(scene.bossPhase2));
+
     this.renderAmbientGlints(ctx, scene.entities, minVisibleY, maxVisibleY, scene.timeS);
 
     if (scene.bullseyeId != null) {
@@ -164,13 +202,25 @@ export class Renderer {
       this.renderBullseye(ctx, scene.entities, scene.bullseyeId, Boolean(scene.bullseyeActive), locked, scene.timeS);
     }
 
-    // Pulsing aim target highlight on 1st & 2nd predicted block/TNT hits
-    if (scene.aimAngleRad !== null && (scene.targetedBlockId || scene.secondTargetedBlockId)) {
+    // Pulsing tactical aim highlights: primary/secondary impact, cleave/1-hit, TNT blast preview & threaded rings
+    if (
+      scene.aimAngleRad !== null &&
+      (scene.targetedBlockId ||
+        scene.secondTargetedBlockId ||
+        (scene.passedRingIds && scene.passedRingIds.length > 0) ||
+        (scene.predictedBlastIds && scene.predictedBlastIds.length > 0))
+    ) {
       this.renderTargetHighlights(
         ctx,
         scene.entities,
         scene.targetedBlockId ?? null,
         scene.secondTargetedBlockId ?? null,
+        scene.passedRingIds ?? [],
+        scene.predictedBlastIds ?? [],
+        scene.effectiveOrbDamage ?? 0,
+        scene.cleaveRatio ?? PHYSICS_CONFIG.CLEAVE_RATIO,
+        scene.tntBlastRadiusPx ?? 150,
+        scene.blastLabel ?? '×{n} BLAST!',
         scene.timeS
       );
     }
@@ -183,6 +233,8 @@ export class Renderer {
         scene.trajectoryImpact,
         scene.trajectorySecondImpact ?? null,
         scene.trajectoryBounceIdx ?? scene.trajectoryDots.length,
+        Boolean(scene.firstBounceIsWall),
+        scene.bankShotLabel ?? 'BANK +25%',
         scene.timeS
       );
     }
@@ -265,12 +317,14 @@ export class Renderer {
       this.renderLightningArcs(ctx, scene.lightningArcs, scene.timeS);
     }
 
-    // Spinning Sawblade Orbs (prop_sawblade.webp) & Overclock / Comet Trails
+    // Spinning Sawblade Orbs (prop_sawblade.webp) & Overclock / Frenzy / Comet Trails
     const overclockActive = (scene.overclockTimer ?? 0) > 0;
+    const frenzyActive = Boolean(scene.frenzyActive);
+    const interpAlpha = scene.alpha ?? 1;
     for (let i = 0; i < scene.orbs.length; i++) {
       const orb = scene.orbs[i];
       if (!orb.alive) continue;
-      this.renderOrb(ctx, orb, scene.skin, overclockActive, scene.timeS, scene.bladePower ?? 0);
+      this.renderOrb(ctx, orb, scene.skin, overclockActive, frenzyActive, scene.timeS, scene.bladePower ?? 0, interpAlpha);
     }
 
     // World Effects, Particles & Floating Text
@@ -283,18 +337,63 @@ export class Renderer {
 
     ctx.restore();
 
-    // 3. True Radial Screen Vignette + Impact Edge Pulse
+    // 3. Cached Radial Screen Vignette + Impact Edge Pulse
+    const vigCanvas = this.getCachedVignette(cssWidth, cssHeight);
+    if (vigCanvas) {
+      ctx.drawImage(vigCanvas, 0, 0, cssWidth, cssHeight);
+    }
     const vigAlpha = scene.juice.getVignetteAlpha();
-    const cx = cssWidth * 0.5;
-    const cy = cssHeight * 0.5;
+    if (vigAlpha > 0.01) {
+      ctx.save();
+      ctx.strokeStyle = `rgba(249, 115, 22, ${Math.min(0.42, vigAlpha).toFixed(2)})`;
+      ctx.lineWidth = 18;
+      ctx.strokeRect(0, 0, cssWidth, cssHeight);
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  private getCachedVignette(w: number, h: number): HTMLCanvasElement | null {
+    const key = `${Math.round(w)}x${Math.round(h)}`;
+    if (this.vignetteCanvas && this.vignetteCacheKey === key) return this.vignetteCanvas;
+    if (typeof document === 'undefined') return null;
+    const c = this.vignetteCanvas ?? document.createElement('canvas');
+    c.width = Math.max(1, Math.round(w));
+    c.height = Math.max(1, Math.round(h));
+    const gctx = c.getContext('2d');
+    if (!gctx) return null;
+    const cx = c.width * 0.5;
+    const cy = c.height * 0.5;
     const outerR = Math.hypot(cx, cy);
-    const vig = ctx.createRadialGradient(cx, cy, outerR * 0.52, cx, cy, outerR);
+    const vig = gctx.createRadialGradient(cx, cy, outerR * 0.52, cx, cy, outerR);
     vig.addColorStop(0, 'rgba(0, 0, 0, 0)');
     vig.addColorStop(0.82, 'rgba(8, 6, 5, 0.22)');
-    vig.addColorStop(1, vigAlpha > 0.01 ? `rgba(249, 115, 22, ${Math.min(0.45, vigAlpha * 1.15).toFixed(2)})` : 'rgba(8, 6, 5, 0.52)');
-    ctx.fillStyle = vig;
-    ctx.fillRect(0, 0, cssWidth, cssHeight);
+    vig.addColorStop(1, 'rgba(8, 6, 5, 0.52)');
+    gctx.clearRect(0, 0, c.width, c.height);
+    gctx.fillStyle = vig;
+    gctx.fillRect(0, 0, c.width, c.height);
+    this.vignetteCanvas = c;
+    this.vignetteCacheKey = key;
+    return c;
+  }
 
+  private drawGlow(
+    ctx: CanvasRenderingContext2D,
+    key: string,
+    innerRgba: string,
+    midRgba: string | undefined,
+    cx: number,
+    cy: number,
+    radius: number,
+    alpha: number = 1
+  ): void {
+    const g = this.atlas.getGlowSprite(key, innerRgba, midRgba);
+    if (!g) return;
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+    ctx.drawImage(g, cx - radius, cy - radius, radius * 2, radius * 2);
     ctx.restore();
   }
 
@@ -309,7 +408,8 @@ export class Renderer {
     scale: number,
     biome: BiomeSpec,
     isPortrait: boolean,
-    topOffsetPx: number
+    topOffsetPx: number,
+    timeS: number
   ): void {
     ctx.fillStyle = biome.index === 0 ? '#16110e' : biome.palette.bgBottom;
     ctx.fillRect(0, 0, cssWidth, cssHeight);
@@ -329,12 +429,12 @@ export class Renderer {
       const baseTile = Math.floor(scrollRaw / tileH);
       const scrollY = scrollRaw - baseTile * tileH;
 
-      const drawFlankColumn = (startTileOffset: number) => {
+      // Mirrored parity rock tiling eliminates horizontal seam bands while staying seamless across scroll
+      const drawFlankColumn = (isRight: boolean) => {
         for (let idx = -1; idx <= Math.ceil((cssHeight + scrollY) / tileH); idx++) {
           const y = idx * tileH - scrollY;
-          const tileIndex = baseTile + idx + startTileOffset;
-          const mirroredY = Math.abs(tileIndex) % 2 === 1;
-          if (mirroredY) {
+          const tileParity = ((baseTile + idx) % 2 + 2) % 2;
+          if (tileParity === 1) {
             ctx.save();
             ctx.translate(0, y + tileH);
             ctx.scale(1, -1);
@@ -344,6 +444,20 @@ export class Renderer {
             ctx.drawImage(flankTex, 0, y - 1, tileW, tileH + 2);
           }
         }
+
+        // Animated ambient flank crystal/torch motes (gives wide screens living depth)
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        for (let m = 0; m < 10; m++) {
+          const px = ((m * 97 + (isRight ? 43 : 19)) % Math.max(60, tileW - 30)) + 15;
+          const drift = ((m * 113 + timeS * (12 + (m % 3) * 5) - scrollRaw * 0.25) % cssHeight + cssHeight) % cssHeight;
+          const glowA = 0.22 + 0.18 * Math.sin(timeS * 2.5 + m * 1.4);
+          ctx.fillStyle = this.hexToRgba(biome.palette.glow, glowA);
+          ctx.beginPath();
+          ctx.arc(px, drift, 1.8 + (m % 3) * 0.7, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
       };
 
       // Left flank
@@ -352,17 +466,17 @@ export class Renderer {
       ctx.rect(0, 0, shaftX, cssHeight);
       ctx.clip();
       ctx.translate(shaftX - tileW, 0);
-      drawFlankColumn(0);
+      drawFlankColumn(false);
       ctx.restore();
 
-      // Right flank (horizontally mirrored + alternating vertical reflection for zero horizontal seam)
+      // Right flank (horizontally mirrored outward away from shaft)
       ctx.save();
       ctx.beginPath();
       ctx.rect(rightX, 0, rightW, cssHeight);
       ctx.clip();
       ctx.translate(rightX + tileW, 0);
       ctx.scale(-1, 1);
-      drawFlankColumn(0);
+      drawFlankColumn(true);
       ctx.restore();
     }
 
@@ -427,18 +541,60 @@ export class Renderer {
     ctx: CanvasRenderingContext2D,
     cameraY: number,
     viewH: number,
+    baseDepthMeters: number,
     biome: BiomeSpec,
-    timeS: number
+    timeS: number,
+    frenzyActive: boolean
   ): void {
-    ctx.fillStyle = biome.index === 0 ? '#1e1612' : biome.palette.bgBottom;
+    const pxPerMeter = PHYSICS_CONFIG.TILE_SIZE / PHYSICS_CONFIG.METERS_PER_ROW;
+    const viewMidDepth = baseDepthMeters + (cameraY + viewH * 0.4) / pxPerMeter;
+    const nextBiome = BIOMES[biome.index + 1];
+    let bgTop = biome.index === 0 ? '#1b130f' : biome.palette.bgTop;
+    let bgBot = biome.index === 0 ? '#241913' : biome.palette.bgBottom;
+    let glowHex = biome.palette.glow;
+
+    if (nextBiome && Number.isFinite(biome.endDepthM)) {
+      const distToEdge = biome.endDepthM - viewMidDepth;
+      if (distToEdge < 20 && distToEdge > -5) {
+        const blend = Math.max(0, Math.min(1, (20 - distToEdge) / 25));
+        bgTop = this.lerpHex(bgTop, nextBiome.palette.bgTop, blend);
+        bgBot = this.lerpHex(bgBot, nextBiome.palette.bgBottom, blend);
+        glowHex = this.lerpHex(glowHex, nextBiome.palette.glow, blend);
+      }
+    }
+
+    const bgGrad = ctx.createLinearGradient(0, cameraY, 0, cameraY + viewH);
+    bgGrad.addColorStop(0, bgTop);
+    bgGrad.addColorStop(1, bgBot);
+    ctx.fillStyle = bgGrad;
     ctx.fillRect(0, cameraY, PHYSICS_CONFIG.SHAFT_WIDTH, viewH);
+
+    // Subtle parallax background mine cross-braces & rock strata arches (0.35x depth illusion)
+    ctx.save();
+    const braceSpacing = 260;
+    const parallaxOffset = cameraY * 0.35;
+    const firstBrace = Math.floor((cameraY - parallaxOffset - 120) / braceSpacing) * braceSpacing;
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.24)';
+    ctx.strokeStyle = this.hexToRgba(glowHex, 0.06);
+    ctx.lineWidth = 2;
+    for (let by = firstBrace; by < cameraY + viewH + braceSpacing; by += braceSpacing) {
+      const drawY = by + parallaxOffset;
+      ctx.fillRect(0, drawY, PHYSICS_CONFIG.SHAFT_WIDTH, 18);
+      ctx.beginPath();
+      ctx.moveTo(0, drawY + 18);
+      ctx.lineTo(52, drawY + 62);
+      ctx.moveTo(PHYSICS_CONFIG.SHAFT_WIDTH, drawY + 18);
+      ctx.lineTo(PHYSICS_CONFIG.SHAFT_WIDTH - 52, drawY + 62);
+      ctx.stroke();
+    }
+    ctx.restore();
 
     // Diagonal volumetric sunbeams / biome energy rays
     ctx.save();
     for (let i = 0; i < 3; i++) {
       const rx = 70 + i * 165 + Math.sin(timeS * 0.4 + i) * 12;
       const rg = ctx.createLinearGradient(rx, cameraY, rx + 90, cameraY + viewH * 0.75);
-      rg.addColorStop(0, this.hexToRgba(biome.palette.glow, 0.14));
+      rg.addColorStop(0, this.hexToRgba(glowHex, frenzyActive ? 0.22 : 0.14));
       rg.addColorStop(1, 'rgba(0,0,0,0)');
       ctx.fillStyle = rg;
       ctx.beginPath();
@@ -451,13 +607,13 @@ export class Renderer {
     }
     ctx.restore();
 
-    // Subtle tile grid
+    // Subtle tile grid + side shaft ambient occlusion vignette
     const ts = PHYSICS_CONFIG.TILE_SIZE;
     const startY = Math.floor(cameraY / ts) * ts;
     const endY = cameraY + viewH + ts;
     ctx.save();
     ctx.strokeStyle = '#ffffff';
-    ctx.globalAlpha = 0.04;
+    ctx.globalAlpha = 0.02;
     ctx.lineWidth = 1;
     for (let x = ts; x < PHYSICS_CONFIG.SHAFT_WIDTH; x += ts) {
       ctx.beginPath();
@@ -471,20 +627,132 @@ export class Renderer {
       ctx.lineTo(PHYSICS_CONFIG.SHAFT_WIDTH, y);
       ctx.stroke();
     }
+    ctx.globalAlpha = 1;
 
-    // Slow drifting ambient dust motes
-    for (let i = 0; i < 18; i++) {
+    // Stenciled depth milestone lines directly on backwall every 25m
+    const minDepthMarker = Math.max(25, Math.floor((baseDepthMeters + cameraY / pxPerMeter) / 25) * 25);
+    const maxDepthMarker = minDepthMarker + Math.ceil(viewH / (pxPerMeter * 25)) * 25 + 25;
+    ctx.font = '700 11px "Lilita One", "Fredoka", system-ui, sans-serif';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'bottom';
+    for (let d = minDepthMarker; d <= maxDepthMarker; d += 25) {
+      const wy = (d - baseDepthMeters) * pxPerMeter;
+      if (wy < cameraY - 20 || wy > cameraY + viewH + 20) continue;
+      const isBiomeEdge = BIOMES.some((b) => b.startDepthM === d && d > 0);
+      ctx.strokeStyle = isBiomeEdge ? this.hexToRgba(glowHex, 0.35) : 'rgba(255, 255, 255, 0.08)';
+      ctx.lineWidth = isBiomeEdge ? 2 : 1;
+      ctx.setLineDash(isBiomeEdge ? [10, 6] : [4, 8]);
+      ctx.beginPath();
+      ctx.moveTo(10, wy);
+      ctx.lineTo(PHYSICS_CONFIG.SHAFT_WIDTH - 10, wy);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = isBiomeEdge ? this.hexToRgba(glowHex, 0.55) : 'rgba(255, 255, 255, 0.16)';
+      ctx.fillText(`${d}m`, PHYSICS_CONFIG.SHAFT_WIDTH - 12, wy - 4);
+    }
+
+    // Biome-flavored ambient motes (embers rise in Magma, snow falls in Subzero, etc.)
+    const riseSign = biome.index === 2 || biome.index === 4 ? -1 : 1;
+    for (let i = 0; i < 22; i++) {
       const mx =
-        (((i * 89 + Math.sin(timeS * 0.7 + i) * 20) % PHYSICS_CONFIG.SHAFT_WIDTH) +
+        (((i * 89 + Math.sin(timeS * 0.7 + i) * 24) % PHYSICS_CONFIG.SHAFT_WIDTH) +
           PHYSICS_CONFIG.SHAFT_WIDTH) %
         PHYSICS_CONFIG.SHAFT_WIDTH;
-      const my = cameraY + (((i * 67 + timeS * (10 + (i % 4) * 3)) % viewH) + viewH) % viewH;
-      ctx.globalAlpha = 0.28 + 0.25 * Math.sin(timeS * 2 + i);
-      ctx.fillStyle = biome.palette.glow;
+      const my =
+        cameraY +
+        (((i * 67 + timeS * riseSign * (11 + (i % 4) * 3.5)) % viewH) + viewH) % viewH;
+      ctx.globalAlpha = 0.25 + 0.25 * Math.sin(timeS * 2.2 + i);
+      ctx.fillStyle = i % 3 === 0 ? biome.palette.accent : glowHex;
       ctx.beginPath();
-      ctx.arc(mx, my, 1.6, 0, Math.PI * 2);
+      ctx.arc(mx, my, i % 4 === 0 ? 2.2 : 1.5, 0, Math.PI * 2);
       ctx.fill();
     }
+
+    // Inner shaft edge shadow (makes timber walls pop with real recessed depth)
+    const wallShadowL = ctx.createLinearGradient(0, 0, 26, 0);
+    wallShadowL.addColorStop(0, 'rgba(0, 0, 0, 0.42)');
+    wallShadowL.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = wallShadowL;
+    ctx.fillRect(0, cameraY, 26, viewH);
+
+    const wallShadowR = ctx.createLinearGradient(PHYSICS_CONFIG.SHAFT_WIDTH - 26, 0, PHYSICS_CONFIG.SHAFT_WIDTH, 0);
+    wallShadowR.addColorStop(0, 'rgba(0, 0, 0, 0)');
+    wallShadowR.addColorStop(1, 'rgba(0, 0, 0, 0.42)');
+    ctx.fillStyle = wallShadowR;
+    ctx.fillRect(PHYSICS_CONFIG.SHAFT_WIDTH - 26, cameraY, 26, viewH);
+
+    ctx.restore();
+  }
+
+  private renderPortalLinks(
+    ctx: CanvasRenderingContext2D,
+    entities: readonly BlockEntity[],
+    minY: number,
+    maxY: number,
+    timeS: number
+  ): void {
+    const byId = new Map<number, BlockEntity>();
+    for (let i = 0; i < entities.length; i++) {
+      if (entities[i].alive && entities[i].kind === 'portal_exit') {
+        byId.set(entities[i].id, entities[i]);
+      }
+    }
+    if (byId.size === 0) return;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(34, 211, 238, 0.24)';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([7, 7]);
+    ctx.lineDashOffset = -timeS * 38;
+    for (let i = 0; i < entities.length; i++) {
+      const e = entities[i];
+      if (!e.alive || e.kind !== 'portal_entry' || e.portalTargetId == null) continue;
+      const exit = byId.get(e.portalTargetId);
+      if (!exit) continue;
+      if ((e.y < minY && exit.y < minY) || (e.y > maxY && exit.y > maxY)) continue;
+      const x1 = e.x + e.width * 0.5;
+      const y1 = e.y + e.height * 0.5;
+      const x2 = exit.x + exit.width * 0.5;
+      const y2 = exit.y + exit.height * 0.5;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.quadraticCurveTo((x1 + x2) * 0.5 + 32, (y1 + y2) * 0.5, x2, y2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  private renderBossBarrierTethers(
+    ctx: CanvasRenderingContext2D,
+    entities: readonly BlockEntity[],
+    minY: number,
+    maxY: number,
+    timeS: number,
+    bossPhase2: boolean
+  ): void {
+    const cores: BlockEntity[] = [];
+    for (let i = 0; i < entities.length; i++) {
+      const b = entities[i];
+      if (b.alive && b.kind === 'boss_core' && b.y + b.height >= minY && b.y <= maxY) {
+        cores.push(b);
+      }
+    }
+    if (cores.length === 0) return;
+    const rowY = cores[0].y + cores[0].height * 0.5;
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const pulse = 0.45 + 0.35 * Math.sin(timeS * (bossPhase2 ? 14 : 6));
+    ctx.strokeStyle = bossPhase2
+      ? `rgba(244, 63, 94, ${pulse.toFixed(2)})`
+      : `rgba(251, 146, 60, ${(pulse * 0.75).toFixed(2)})`;
+    ctx.lineWidth = bossPhase2 ? 3.5 : 2.5;
+    ctx.beginPath();
+    ctx.moveTo(8, rowY);
+    for (let seg = 1; seg <= 16; seg++) {
+      const sx = 8 + ((PHYSICS_CONFIG.SHAFT_WIDTH - 16) * seg) / 16;
+      const jitter = Math.sin(timeS * 24 + seg * 1.9) * (bossPhase2 ? 5 : 2.5);
+      ctx.lineTo(sx, rowY + jitter);
+    }
+    ctx.stroke();
     ctx.restore();
   }
 
@@ -526,17 +794,17 @@ export class Renderer {
       const swayRad = Math.sin(timeS * 2.4 + sy * 0.01) * 0.035; // +-2 degrees
 
       for (const lx of [-beamW * 0.5, PHYSICS_CONFIG.SHAFT_WIDTH + beamW * 0.5]) {
-        // Additive golden light pool casting softly inward over the shaft
-        ctx.save();
-        ctx.globalCompositeOperation = 'lighter';
-        const glow = ctx.createRadialGradient(lx, sy + 16, 2, lx, sy + 16, 86 * flicker);
-        glow.addColorStop(0, this.hexToRgba(biome.palette.glow, 0.3 * flicker));
-        glow.addColorStop(1, 'rgba(0,0,0,0)');
-        ctx.fillStyle = glow;
-        ctx.beginPath();
-        ctx.arc(lx, sy + 16, 86 * flicker, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
+        // Additive golden light pool casting softly inward over the shaft (pre-baked glow sprite)
+        this.drawGlow(
+          ctx,
+          `lantern_${biome.index}`,
+          this.hexToRgba(biome.palette.glow, 0.34),
+          undefined,
+          lx,
+          sy + 16,
+          86 * flicker,
+          flicker
+        );
 
         // Iron mounting hook centered on timber beam
         ctx.strokeStyle = '#181210';
@@ -568,46 +836,94 @@ export class Renderer {
     impactPoint: { x: number; y: number } | null,
     secondImpactPoint: { x: number; y: number } | null,
     bounceStartIdx: number,
+    firstBounceIsWall: boolean,
+    bankShotLabel: string,
     timeS: number
   ): void {
-    const pulseOffset = (timeS * 5) % 1;
+    const pulseOffset = (timeS * 6.5) % 1;
+    // Soft glowing guide line underneath beads for crisp continuity
+    if (dots.length >= 2) {
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineWidth = 3;
+      for (let i = 1; i < dots.length; i++) {
+        const isPost = i >= bounceStartIdx;
+        ctx.strokeStyle = isPost ? 'rgba(56, 189, 248, 0.22)' : 'rgba(253, 224, 71, 0.28)';
+        ctx.beginPath();
+        ctx.moveTo(dots[i - 1].x, dots[i - 1].y);
+        ctx.lineTo(dots[i].x, dots[i].y);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
     for (let i = 0; i < dots.length; i++) {
       const dot = dots[i];
       const isPostBounce = i >= bounceStartIdx;
       const alpha =
-        (isPostBounce ? 0.62 : 1) *
-        (1 - i / (dots.length + 3)) *
-        (0.78 + 0.22 * Math.sin((i - pulseOffset) * 1.4));
+        (isPostBounce ? 0.68 : 1) *
+        (1 - i / (dots.length + 3.5)) *
+        (0.78 + 0.22 * Math.sin((i - pulseOffset) * 1.6));
+      const r = Math.max(2.0, (isPostBounce ? 3.8 : 5.0) - i * 0.14);
       ctx.fillStyle = isPostBounce
         ? `rgba(56, 189, 248, ${alpha.toFixed(2)})`
         : `rgba(255, 224, 102, ${alpha.toFixed(2)})`;
       ctx.beginPath();
-      ctx.arc(dot.x, dot.y, Math.max(1.8, (isPostBounce ? 3.5 : 4.6) - i * 0.14), 0, Math.PI * 2);
+      ctx.arc(dot.x, dot.y, r, 0, Math.PI * 2);
       ctx.fill();
+      if (!isPostBounce && i % 2 === 0) {
+        ctx.fillStyle = `rgba(255, 255, 255, ${(alpha * 0.65).toFixed(2)})`;
+        ctx.beginPath();
+        ctx.arc(dot.x, dot.y, r * 0.45, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
 
     if (impactPoint) {
       ctx.save();
-      const ringR = 8.5 + Math.sin(timeS * 8) * 1.8;
-      ctx.strokeStyle = 'rgba(255, 216, 77, 0.95)';
-      ctx.lineWidth = 2.5;
+      const ringR = 9.5 + Math.sin(timeS * 8) * 2.0;
+      ctx.strokeStyle = 'rgba(255, 216, 77, 0.96)';
+      ctx.lineWidth = 2.6;
       ctx.beginPath();
       ctx.arc(impactPoint.x, impactPoint.y, ringR, 0, Math.PI * 2);
       ctx.stroke();
-      ctx.fillStyle = 'rgba(255, 216, 77, 0.35)';
+      ctx.fillStyle = 'rgba(255, 216, 77, 0.42)';
       ctx.beginPath();
-      ctx.arc(impactPoint.x, impactPoint.y, 3.5, 0, Math.PI * 2);
+      ctx.arc(impactPoint.x, impactPoint.y, 4, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
     }
 
     if (secondImpactPoint) {
       ctx.save();
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.8)';
-      ctx.lineWidth = 2;
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.85)';
+      ctx.lineWidth = 2.2;
       ctx.beginPath();
-      ctx.arc(secondImpactPoint.x, secondImpactPoint.y, 6.5, 0, Math.PI * 2);
+      ctx.arc(secondImpactPoint.x, secondImpactPoint.y, 7, 0, Math.PI * 2);
       ctx.stroke();
+      ctx.restore();
+    }
+
+    if (firstBounceIsWall && impactPoint) {
+      const clampedX = Math.max(46, Math.min(PHYSICS_CONFIG.SHAFT_WIDTH - 46, impactPoint.x + (impactPoint.x < 40 ? 44 : -44)));
+      const badgeY = Math.max(96, impactPoint.y - 16);
+      const fontScale = Math.max(1, 0.85 / this.currentScale);
+      const fontPx = Math.round(10 * fontScale);
+      const padH = Math.round(18 * fontScale);
+      ctx.save();
+      ctx.font = `800 ${fontPx}px "Lilita One", "Fredoka", system-ui, sans-serif`;
+      const tw = Math.max(Math.round(58 * fontScale), ctx.measureText(bankShotLabel).width + 14);
+      ctx.fillStyle = 'rgba(12, 10, 9, 0.9)';
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.roundRect(clampedX - tw * 0.5, badgeY - padH * 0.5, tw, padH, 6);
+      ctx.fill();
+      ctx.stroke();
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#7dd3fc';
+      ctx.fillText(bankShotLabel, clampedX, badgeY);
       ctx.restore();
     }
   }
@@ -846,15 +1162,38 @@ export class Renderer {
     entities: readonly BlockEntity[],
     primaryId: number | null,
     secondaryId: number | null,
+    passedRingIds: readonly number[],
+    predictedBlastIds: readonly number[],
+    effectiveDamage: number,
+    cleaveRatio: number,
+    tntBlastRadiusPx: number,
+    blastLabel: string,
     timeS: number
   ): void {
     const pulse = 0.55 + 0.45 * Math.sin(timeS * 10);
+    const ringSet = passedRingIds.length > 0 ? new Set(passedRingIds) : null;
+    const blastSet = predictedBlastIds.length > 0 ? new Set(predictedBlastIds) : null;
+    const tntSources: BlockEntity[] = [];
+
     for (let i = 0; i < entities.length; i++) {
       const b = entities[i];
       if (!b.alive) continue;
+      if (ringSet && b.kind === 'power_ring' && ringSet.has(b.id)) {
+        const cx = b.x + b.width * 0.5;
+        const cy = b.y + b.height * 0.5;
+        ctx.save();
+        ctx.strokeStyle = `rgba(253, 224, 71, ${(0.75 + 0.25 * pulse).toFixed(2)})`;
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.arc(cx, cy, (b.radius || 24) + 5 + pulse * 2.5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
       const isPrimary = b.id === primaryId;
       const isSecondary = !isPrimary && b.id === secondaryId;
       if (!isPrimary && !isSecondary) continue;
+
+      if (b.kind === 'tnt') tntSources.push(b);
 
       ctx.save();
       if (b.kind === 'bumper' || b.kind === 'portal_entry') {
@@ -868,19 +1207,110 @@ export class Renderer {
         ctx.arc(cx, cy, b.radius + 4 + (isPrimary ? pulse * 2 : 0), 0, Math.PI * 2);
         ctx.stroke();
       } else {
-        const pad = isPrimary ? 2 + pulse * 1.5 : 1.5;
-        ctx.strokeStyle = isPrimary
-          ? `rgba(253, 224, 71, ${(0.72 + 0.28 * pulse).toFixed(2)})`
+        const canCleave =
+          effectiveDamage > 0 && Number.isFinite(b.hp) && effectiveDamage >= cleaveRatio * b.hp;
+        const canKill =
+          effectiveDamage > 0 && Number.isFinite(b.hp) && effectiveDamage >= b.hp;
+        const pad = isPrimary ? 2.5 + pulse * 1.5 : 1.5;
+        const col = canCleave
+          ? `rgba(34, 211, 238, ${(0.8 + 0.2 * pulse).toFixed(2)})`
+          : isPrimary
+          ? `rgba(253, 224, 71, ${(0.78 + 0.22 * pulse).toFixed(2)})`
           : 'rgba(56, 189, 248, 0.65)';
-        ctx.fillStyle = isPrimary
-          ? `rgba(253, 224, 71, ${(0.1 + 0.1 * pulse).toFixed(2)})`
+        ctx.strokeStyle = col;
+        ctx.fillStyle = canCleave
+          ? `rgba(34, 211, 238, ${(0.14 + 0.1 * pulse).toFixed(2)})`
+          : isPrimary
+          ? `rgba(253, 224, 71, ${(0.12 + 0.1 * pulse).toFixed(2)})`
           : 'rgba(56, 189, 248, 0.08)';
         ctx.lineWidth = isPrimary ? 3 : 2;
         if (!isPrimary) ctx.setLineDash([5, 4]);
         ctx.fillRect(b.x - pad, b.y - pad, b.width + pad * 2, b.height + pad * 2);
         ctx.strokeRect(b.x - pad, b.y - pad, b.width + pad * 2, b.height + pad * 2);
+
+        if (isPrimary && (canCleave || canKill)) {
+          ctx.setLineDash([]);
+          const tag = canCleave ? 'CLEAVE!' : '1-HIT!';
+          const fontScale = Math.max(1, 0.85 / this.currentScale);
+          const fontPx = Math.round(9.5 * fontScale);
+          const pillH = Math.round(14 * fontScale);
+          ctx.font = `800 ${fontPx}px "Lilita One", "Fredoka", system-ui, sans-serif`;
+          const tw = Math.max(Math.round(38 * fontScale), ctx.measureText(tag).width + 12);
+          const tagX = b.x + b.width * 0.5;
+          const tagY = b.y - Math.round(9 * fontScale);
+          ctx.fillStyle = 'rgba(12, 10, 9, 0.9)';
+          ctx.strokeStyle = canCleave ? 'rgba(34, 211, 238, 0.92)' : 'rgba(253, 224, 71, 0.92)';
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.roundRect(tagX - tw * 0.5, tagY - pillH * 0.5, tw, pillH, 5);
+          ctx.fill();
+          ctx.stroke();
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillStyle = canCleave ? '#67e8f9' : '#fde047';
+          ctx.fillText(tag, tagX, tagY);
+        }
       }
       ctx.restore();
+    }
+
+    // Tactical TNT Blast Radius Preview Ring + affected chain-reaction highlights
+    if (tntSources.length > 0) {
+      for (const tnt of tntSources) {
+        const tx = tnt.x + tnt.width * 0.5;
+        const ty = tnt.y + tnt.height * 0.5;
+        ctx.save();
+        ctx.strokeStyle = `rgba(251, 146, 60, ${(0.55 + 0.3 * pulse).toFixed(2)})`;
+        ctx.fillStyle = 'rgba(251, 146, 60, 0.07)';
+        ctx.lineWidth = 2.2;
+        ctx.setLineDash([8, 6]);
+        ctx.lineDashOffset = -timeS * 28;
+        ctx.beginPath();
+        ctx.arc(tx, ty, tntBlastRadiusPx, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        for (let i = 0; i < entities.length; i++) {
+          const other = entities[i];
+          if (!other.alive || other.id === tnt.id || !Number.isFinite(other.hp)) continue;
+          const ox = other.x + other.width * 0.5;
+          const oy = other.y + other.height * 0.5;
+          const inChain =
+            (blastSet && blastSet.has(other.id)) ||
+            Math.hypot(ox - tx, oy - ty) <= tntBlastRadiusPx + other.width * 0.4;
+          if (inChain) {
+            const isChainTnt = other.kind === 'tnt';
+            ctx.strokeStyle = isChainTnt
+              ? `rgba(248, 113, 113, ${(0.78 + 0.22 * pulse).toFixed(2)})`
+              : `rgba(251, 191, 36, ${(0.45 + 0.25 * pulse).toFixed(2)})`;
+            ctx.lineWidth = isChainTnt ? 2.5 : 1.5;
+            ctx.strokeRect(other.x - 1, other.y - 1, other.width + 2, other.height + 2);
+          }
+        }
+        const totalBlast = Math.max(predictedBlastIds.length, 0);
+        if (totalBlast >= 2) {
+          const bLabel = blastLabel.replace('{n}', String(totalBlast));
+          const fontScale = Math.max(1, 0.85 / this.currentScale);
+          const fontPx = Math.round(10.5 * fontScale);
+          const pillH = Math.round(16 * fontScale);
+          ctx.font = `800 ${fontPx}px "Lilita One", "Fredoka", system-ui, sans-serif`;
+          const btw = Math.max(Math.round(54 * fontScale), ctx.measureText(bLabel).width + 14);
+          const tagY = tnt.y - Math.round(10 * fontScale);
+          ctx.fillStyle = 'rgba(24, 14, 10, 0.92)';
+          ctx.strokeStyle = '#fb923c';
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.roundRect(tx - btw * 0.5, tagY - pillH * 0.5, btw, pillH, 6);
+          ctx.fill();
+          ctx.stroke();
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillStyle = '#fde047';
+          ctx.fillText(bLabel, tx, tagY);
+        }
+        ctx.restore();
+      }
     }
   }
 
@@ -957,9 +1387,70 @@ export class Renderer {
     const nextVisX =
       Math.abs(targetX - visX) < 0.4 ? targetX : visX + (targetX - visX) * Math.min(1, rawDt * 24);
     b.renderX = nextVisX;
-    const drawX = nextVisX;
+    // hitPunch and ringPulseTimer are owned/decayed by PhysicsEngine.step
+    const punch = b.hitPunch ?? 0;
+    const drawX = nextVisX + (b.hitDirX ?? 0) * punch * 3.8;
+    const drawY = b.y + (b.hitDirY ?? 0) * punch * 3.8;
     const cx = drawX + b.width * 0.5;
-    const cy = b.y + b.height * 0.5;
+    const cy = drawY + b.height * 0.5;
+
+    if (b.kind === 'power_ring') {
+      const r = b.radius || 24;
+      const flared = (b.ringPulseTimer ?? 0) > 0;
+      const pulse = 1 + Math.sin(timeS * 5 + b.id) * 0.06 + (flared ? 0.22 : 0);
+      ctx.save();
+      ctx.translate(cx, cy);
+      this.drawGlow(
+        ctx,
+        flared ? 'ring_flare' : 'ring_idle',
+        flared ? 'rgba(253, 224, 71, 0.86)' : 'rgba(34, 211, 238, 0.58)',
+        flared ? 'rgba(250, 204, 21, 0.35)' : 'rgba(56, 189, 248, 0.24)',
+        0,
+        0,
+        r * 1.75 * pulse
+      );
+
+      ctx.rotate(timeS * 2.2);
+      ctx.strokeStyle = flared ? '#fde047' : '#38bdf8';
+      ctx.lineWidth = 3.8;
+      ctx.beginPath();
+      ctx.arc(0, 0, r * pulse, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#f8fafc';
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.arc(0, 0, (r - 1.5) * pulse, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#fde047';
+      ctx.lineWidth = 2.2;
+      ctx.setLineDash([7, 7]);
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.72 * pulse, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      for (let p = 0; p < 3; p++) {
+        const a = (Math.PI * 2 * p) / 3;
+        ctx.fillStyle = '#fffbeb';
+        ctx.beginPath();
+        ctx.arc(Math.cos(a) * r * pulse, Math.sin(a) * r * pulse, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.rotate(-timeS * 2.2);
+      const fontPx = Math.round(9.5 * Math.max(1, 0.85 / this.currentScale));
+      ctx.font = `800 ${fontPx}px "Lilita One", system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.strokeStyle = '#09090b';
+      ctx.lineWidth = 3.2;
+      ctx.strokeText('+25%', 0, 1);
+      ctx.fillStyle = '#fef08a';
+      ctx.fillText('+25%', 0, 1);
+      ctx.restore();
+      return;
+    }
 
     if (
       b.kind === 'pickup_split' ||
@@ -976,16 +1467,7 @@ export class Renderer {
           : 'rgba(249, 115, 22, 0.58)';
       ctx.save();
       ctx.translate(cx, cy + bob);
-      ctx.save();
-      ctx.globalCompositeOperation = 'lighter';
-      const aura = ctx.createRadialGradient(0, 0, 2, 0, 0, b.radius * 1.45);
-      aura.addColorStop(0, glowColor);
-      aura.addColorStop(1, 'rgba(0,0,0,0)');
-      ctx.fillStyle = aura;
-      ctx.beginPath();
-      ctx.arc(0, 0, b.radius * 1.45, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
+      this.drawGlow(ctx, `pickup_${b.kind}`, glowColor, undefined, 0, 0, b.radius * 1.45);
       if (sprite) {
         const s = b.radius * 2.3;
         ctx.drawImage(sprite, -s * 0.5, -s * 0.5, s, s);
@@ -1009,16 +1491,7 @@ export class Renderer {
       ctx.save();
       ctx.translate(cx, cy);
       ctx.rotate(timeS * 5 + b.id);
-      ctx.save();
-      ctx.globalCompositeOperation = 'lighter';
-      const aura = ctx.createRadialGradient(0, 0, 2, 0, 0, b.radius * 1.4);
-      aura.addColorStop(0, 'rgba(244, 63, 94, 0.65)');
-      aura.addColorStop(1, 'rgba(0,0,0,0)');
-      ctx.fillStyle = aura;
-      ctx.beginPath();
-      ctx.arc(0, 0, b.radius * 1.4, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
+      this.drawGlow(ctx, 'boss_shard', 'rgba(244, 63, 94, 0.65)', undefined, 0, 0, b.radius * 1.4);
       if (shardSprite) {
         const s = b.radius * 2.1;
         ctx.drawImage(shardSprite, -s * 0.5, -s * 0.5, s, s);
@@ -1039,16 +1512,15 @@ export class Renderer {
       ctx.translate(cx, cy);
 
       const pulse = 1 + Math.sin(timeS * 4.5 + b.id) * 0.08;
-      ctx.save();
-      ctx.globalCompositeOperation = 'lighter';
-      const aura = ctx.createRadialGradient(0, 0, b.radius * 0.2, 0, 0, b.radius * 1.45 * pulse);
-      aura.addColorStop(0, isEntry ? 'rgba(34, 211, 238, 0.55)' : 'rgba(251, 146, 60, 0.55)');
-      aura.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = aura;
-      ctx.beginPath();
-      ctx.arc(0, 0, b.radius * 1.45 * pulse, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
+      this.drawGlow(
+        ctx,
+        isEntry ? 'portal_entry' : 'portal_exit',
+        isEntry ? 'rgba(34, 211, 238, 0.55)' : 'rgba(251, 146, 60, 0.55)',
+        undefined,
+        0,
+        0,
+        b.radius * 1.45 * pulse
+      );
 
       ctx.rotate(timeS * (isEntry ? 2.4 : -2.4));
       if (portalTex) {
@@ -1069,8 +1541,16 @@ export class Renderer {
       ctx.save();
       const isAmber = b.id % 2 === 0;
       const bumperTex = this.atlas.getPropBumper(isAmber);
-      const squash = b.hitFlashTimer > 0 ? 1.22 : 1 + Math.sin(timeS * 5 + b.id) * 0.03;
+      const bp = b.bumperPulse ?? 0;
+      const springScale = bp > 0.001 ? 0.28 * Math.sin(bp * Math.PI) : 0;
+      const squash = 1 + Math.sin(timeS * 5 + b.id) * 0.03 + springScale;
       ctx.translate(cx, cy);
+      // Soft grounded drop shadow
+      ctx.fillStyle = 'rgba(6, 5, 4, 0.42)';
+      ctx.beginPath();
+      ctx.arc(2, 4, b.radius * 0.96, 0, Math.PI * 2);
+      ctx.fill();
+
       ctx.scale(squash, squash);
       if (bumperTex) {
         const size = b.radius * 2.45;
@@ -1092,40 +1572,84 @@ export class Renderer {
       return;
     }
 
-    const sprite = this.atlas.getBlockSprite(b.kind, biome, b.col, b.row);
+    const sprite = this.atlas.getBlockSprite(b.kind === 'geode' ? 'granite' : b.kind, biome, b.col, b.row);
     ctx.save();
+
+    // Grounded 3D drop shadow behind block
+    ctx.fillStyle = 'rgba(6, 5, 4, 0.45)';
+    ctx.beginPath();
+    ctx.roundRect(drawX + 3, drawY + 5, b.width, b.height, 7);
+    ctx.fill();
+
+    if (punch > 0.01) {
+      const ax = Math.abs(b.hitDirX ?? 0);
+      const ay = Math.abs(b.hitDirY ?? 0);
+      const sx = 1 + ay * punch * 0.14 - ax * punch * 0.12;
+      const sy = 1 + ax * punch * 0.14 - ay * punch * 0.12;
+      ctx.translate(cx, cy);
+      ctx.scale(sx, sy);
+      ctx.translate(-cx, -cy);
+    }
 
     if (b.kind === 'boss_core') {
       const pulse = 0.55 + 0.35 * Math.sin(timeS * 5 + b.id);
-      ctx.save();
-      ctx.globalCompositeOperation = 'lighter';
-      const coreGlow = ctx.createRadialGradient(cx, cy, 4, cx, cy, b.width * 0.78);
-      coreGlow.addColorStop(0, `rgba(251, 146, 60, ${(0.55 * pulse).toFixed(2)})`);
-      coreGlow.addColorStop(0.6, `rgba(244, 63, 94, ${(0.28 * pulse).toFixed(2)})`);
-      coreGlow.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = coreGlow;
-      ctx.beginPath();
-      ctx.arc(cx, cy, b.width * 0.78, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
+      this.drawGlow(ctx, 'boss_core', 'rgba(251, 146, 60, 0.6)', 'rgba(244, 63, 94, 0.32)', cx, cy, b.width * 0.78, pulse);
     } else if (b.kind === 'vault') {
-      ctx.save();
-      ctx.globalCompositeOperation = 'lighter';
-      const vGlow = ctx.createRadialGradient(cx, cy, 4, cx, cy, b.width * 0.7);
-      vGlow.addColorStop(0, 'rgba(250, 204, 21, 0.32)');
-      vGlow.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = vGlow;
-      ctx.beginPath();
-      ctx.arc(cx, cy, b.width * 0.7, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
+      this.drawGlow(ctx, 'vault', 'rgba(250, 204, 21, 0.36)', undefined, cx, cy, b.width * 0.75);
+    } else if (b.kind === 'geode') {
+      const gPulse = 0.65 + 0.35 * Math.sin(timeS * 4.2 + b.id);
+      this.drawGlow(ctx, 'geode', 'rgba(232, 121, 249, 0.7)', 'rgba(56, 189, 248, 0.3)', cx, cy, b.width * 0.92, gPulse);
     }
 
     if (sprite) {
-      ctx.drawImage(sprite, drawX, b.y, b.width, b.height);
+      ctx.drawImage(sprite, drawX, drawY, b.width, b.height);
     } else {
       ctx.fillStyle = biome.palette.strataFill;
-      ctx.fillRect(drawX, b.y, b.width, b.height);
+      ctx.fillRect(drawX, drawY, b.width, b.height);
+    }
+    // Subtle dark wash over plain strata so high-value ores, TNT, geodes & blades pop
+    if (b.kind === 'strata') {
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.14)';
+      ctx.fillRect(drawX, drawY, b.width, b.height);
+    }
+
+    if (b.kind === 'geode') {
+      // Faceted crystalline spikes placed along the block's corners/rim so the center HP stays crisp
+      ctx.save();
+      ctx.translate(cx, cy);
+      const spikes: Array<[number, number, number, string]> = [
+        [-21, -18, -0.65, '#e879f9'],
+        [20, -19, 0.6, '#38bdf8'],
+        [0, -24, 0, '#f0abfc'],
+        [-19, 17, -2.35, '#c084fc'],
+        [20, 17, 2.35, '#67e8f9'],
+      ];
+      for (const [sx, sy, rot, col] of spikes) {
+        ctx.save();
+        ctx.translate(sx, sy);
+        ctx.rotate(rot);
+        ctx.fillStyle = col;
+        ctx.strokeStyle = '#181210';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(0, -11);
+        ctx.lineTo(5, 2);
+        ctx.lineTo(0, 5);
+        ctx.lineTo(-5, 2);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        // Crisp crystalline facet highlight
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+        ctx.beginPath();
+        ctx.moveTo(0, -10);
+        ctx.lineTo(2.2, -1);
+        ctx.lineTo(0, 2);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+      ctx.restore();
     }
 
     if (b.kind === 'laser') {
@@ -1166,7 +1690,8 @@ export class Renderer {
           ctx.stroke();
         }
         ctx.rotate(-rot);
-        ctx.font = '800 10px "Lilita One", system-ui, sans-serif';
+        const fontPx = Math.round(10 * Math.max(1, 0.85 / this.currentScale));
+        ctx.font = `800 ${fontPx}px "Lilita One", system-ui, sans-serif`;
         ctx.fillStyle = '#fde047';
         ctx.strokeStyle = '#181210';
         ctx.lineWidth = 3;
@@ -1177,13 +1702,29 @@ export class Renderer {
       ctx.restore();
     }
 
-    // Hit flash or Burn DoT tint overlay
-    if (b.hitFlashTimer > 0) {
+    // TNT staggered chain fuse flash, hit flash, or Thermite Burn DoT overlay
+    if ((b.tntFuseTimer ?? 0) > 0) {
+      const fusePulse = 0.55 + 0.45 * Math.sin((b.tntFuseTimer ?? 0) * 140);
+      ctx.fillStyle = `rgba(255, 224, 130, ${(0.45 + fusePulse * 0.4).toFixed(2)})`;
+      ctx.fillRect(drawX + 2, drawY + 2, b.width - 4, b.height - 4);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2.5;
+      ctx.strokeRect(drawX + 1.5, drawY + 1.5, b.width - 3, b.height - 3);
+    } else if (b.hitFlashTimer > 0) {
       ctx.fillStyle = 'rgba(255, 255, 255, 0.65)';
-      ctx.fillRect(drawX + 2, b.y + 2, b.width - 4, b.height - 4);
+      ctx.fillRect(drawX + 2, drawY + 2, b.width - 4, b.height - 4);
     } else if ((b.burnTimer ?? 0) > 0) {
-      ctx.fillStyle = 'rgba(249, 115, 22, 0.25)';
-      ctx.fillRect(drawX + 2, b.y + 2, b.width - 4, b.height - 4);
+      ctx.fillStyle = 'rgba(249, 115, 22, 0.28)';
+      ctx.fillRect(drawX + 2, drawY + 2, b.width - 4, b.height - 4);
+      for (let f = 0; f < 3; f++) {
+        const t = (timeS * 4 + f * 0.33 + b.id * 0.17) % 1;
+        const fx = drawX + 10 + f * 17;
+        const fy = drawY + b.height - 6 - t * 24;
+        ctx.fillStyle = t < 0.5 ? 'rgba(253, 224, 71, 0.8)' : 'rgba(249, 115, 22, 0.6)';
+        ctx.beginPath();
+        ctx.arc(fx, fy, 3 * (1 - t * 0.5), 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
 
     // Progressive Stage 2 crack_stage_1/2/3.webp overlay (with vector fallback)
@@ -1195,24 +1736,24 @@ export class Renderer {
         if (crackSprite) {
           ctx.save();
           ctx.globalAlpha = 0.92;
-          ctx.drawImage(crackSprite, drawX, b.y, b.width, b.height);
+          ctx.drawImage(crackSprite, drawX, drawY, b.width, b.height);
           ctx.restore();
         } else {
           ctx.save();
           ctx.beginPath();
-          ctx.rect(drawX + 2, b.y + 2, b.width - 4, b.height - 4);
+          ctx.rect(drawX + 2, drawY + 2, b.width - 4, b.height - 4);
           ctx.clip();
 
           ctx.strokeStyle = 'rgba(24, 18, 16, 0.78)';
           ctx.lineWidth = 3.2;
           ctx.lineCap = 'round';
           ctx.lineJoin = 'round';
-          this.traceJaggedCracks(ctx, drawX, b.y, b.width, b.height, cx, cy, ratio, b.id);
+          this.traceJaggedCracks(ctx, drawX, drawY, b.width, b.height, cx, cy, ratio, b.id);
           ctx.stroke();
 
           ctx.strokeStyle = 'rgba(255, 224, 102, 0.92)';
           ctx.lineWidth = 1.6;
-          this.traceJaggedCracks(ctx, drawX, b.y, b.width, b.height, cx, cy, ratio, b.id);
+          this.traceJaggedCracks(ctx, drawX, drawY, b.width, b.height, cx, cy, ratio, b.id);
           ctx.stroke();
           ctx.restore();
         }
@@ -1352,15 +1893,21 @@ export class Renderer {
         ctx.rotate(Math.atan2(dy, dx));
         ctx.drawImage(boltImg, 0, -18, len, 36);
         ctx.restore();
-      } else {
-        ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 3;
-        ctx.beginPath();
-        ctx.moveTo(a.x1, a.y1);
-        ctx.lineTo((a.x1 + a.x2) * 0.5 + Math.sin(timeS * 40) * 8, (a.y1 + a.y2) * 0.5);
-        ctx.lineTo(a.x2, a.y2);
-        ctx.stroke();
       }
+      // Crisp multi-segment core arc
+      const nx = -dy / len;
+      const ny = dx / len;
+      ctx.strokeStyle = '#e0f2fe';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.moveTo(a.x1, a.y1);
+      for (let s = 1; s < 4; s++) {
+        const t = s / 4;
+        const jit = Math.sin(timeS * 48 + s * 3.1 + a.x1) * 10;
+        ctx.lineTo(a.x1 + dx * t + nx * jit, a.y1 + dy * t + ny * jit);
+      }
+      ctx.lineTo(a.x2, a.y2);
+      ctx.stroke();
     }
     ctx.restore();
   }
@@ -1390,17 +1937,19 @@ export class Renderer {
     }
     ctx.restore();
     // Bright gold aura (pulses red-gold when it is about to escape)
+    const pulse = 0.65 + 0.25 * Math.sin(timeS * (urgent ? 18 : 6));
+    this.drawGlow(
+      ctx,
+      urgent ? 'goblin_urgent' : 'goblin_idle',
+      urgent ? 'rgba(251, 146, 60, 0.9)' : 'rgba(253, 224, 71, 0.9)',
+      urgent ? 'rgba(249, 115, 22, 0.28)' : 'rgba(250, 204, 21, 0.28)',
+      0,
+      0,
+      r * 2.4,
+      pulse
+    );
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
-    const pulse = 0.65 + 0.25 * Math.sin(timeS * (urgent ? 18 : 6));
-    const aura = ctx.createRadialGradient(0, 0, 2, 0, 0, r * 2.4);
-    aura.addColorStop(0, urgent ? `rgba(251, 146, 60, ${pulse})` : `rgba(253, 224, 71, ${pulse})`);
-    aura.addColorStop(0.55, urgent ? 'rgba(249, 115, 22, 0.25)' : 'rgba(250, 204, 21, 0.25)');
-    aura.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = aura;
-    ctx.beginPath();
-    ctx.arc(0, 0, r * 2.4, 0, Math.PI * 2);
-    ctx.fill();
     // Twinkling star above its head
     const star = this.atlas.getAdditiveVfxSprite('spark_star');
     if (star) {
@@ -1435,20 +1984,118 @@ export class Renderer {
         ctx.fill();
       }
     }
-    // Chest body, leaning into its run direction
-    ctx.rotate(Math.sin(timeS * 14 + b.id) * 0.12 + dir * 0.08);
+    // Distinctive Treasure Goblin Mine-Cart silhouette (emerald goblin pilot + coin sack + spinning wheels)
+    ctx.rotate(Math.sin(timeS * 14 + b.id) * 0.1 + dir * 0.06);
     ctx.scale(dir, 1);
-    const chest = this.atlas.getBlockSprite('vault', biome, b.col, b.row);
-    const size = r * 2.2;
-    if (chest) {
-      ctx.drawImage(chest, -size * 0.5, -size * 0.5, size, size * 0.86);
-    } else {
-      ctx.fillStyle = '#b45309';
-      ctx.fillRect(-r, -r * 0.8, r * 2, r * 1.6);
-      ctx.fillStyle = '#fde047';
-      ctx.fillRect(-r * 0.25, -r * 0.3, r * 0.5, r * 0.5);
+    const wheelSpin = timeS * 16;
+    // Goblin head & pointed ears peeking behind gold pile
+    ctx.fillStyle = '#22c55e';
+    ctx.strokeStyle = '#181210';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.ellipse(2, -r * 0.48, r * 0.52, r * 0.45, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    // Pointy goblin ear
+    ctx.beginPath();
+    ctx.moveTo(-r * 0.35, -r * 0.52);
+    ctx.lineTo(-r * 0.95, -r * 0.85);
+    ctx.lineTo(-r * 0.42, -r * 0.28);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    // Glowing yellow miner goggles
+    ctx.fillStyle = '#fde047';
+    ctx.beginPath();
+    ctx.arc(r * 0.28, -r * 0.52, r * 0.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    // Overflowing gold sack inside cart
+    ctx.fillStyle = '#fbbf24';
+    ctx.beginPath();
+    ctx.arc(-r * 0.3, -r * 0.22, r * 0.48, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    // Brass-trimmed oak mine cart body
+    ctx.fillStyle = biome.index >= 4 ? '#334155' : '#78350f';
+    ctx.beginPath();
+    ctx.roundRect(-r * 0.95, -r * 0.22, r * 1.9, r * 0.88, 6);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(-r * 0.95, -r * 0.14, r * 1.9, r * 0.22);
+    // Spinning iron cart wheels
+    for (const wx of [-r * 0.55, r * 0.55]) {
+      ctx.save();
+      ctx.translate(wx, r * 0.68);
+      ctx.rotate(wheelSpin);
+      ctx.fillStyle = '#94a3b8';
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.28, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#181210';
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.08, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
     }
     ctx.restore();
+  }
+
+  private drawTaperedRibbon(
+    ctx: CanvasRenderingContext2D,
+    ptsX: Float64Array,
+    ptsY: Float64Array,
+    startIdx: number,
+    count: number,
+    maxHalfW: number
+  ): void {
+    const n = count - startIdx;
+    if (n < 2) return;
+    let lastDx = 0;
+    let lastDy = 1;
+    for (let k = 0; k < n; k++) {
+      const idx = startIdx + k;
+      let dx = 0;
+      let dy = 0;
+      if (k < n - 1) {
+        dx = ptsX[idx + 1] - ptsX[idx];
+        dy = ptsY[idx + 1] - ptsY[idx];
+      } else {
+        dx = ptsX[idx] - ptsX[idx - 1];
+        dy = ptsY[idx] - ptsY[idx - 1];
+      }
+      const len = Math.hypot(dx, dy);
+      if (len > 1e-4) {
+        lastDx = dx / len;
+        lastDy = dy / len;
+      }
+      const nx = -lastDy;
+      const ny = lastDx;
+      const t = (k + 1) / n;
+      const hw = maxHalfW * t;
+      this.trailLeftX[k] = ptsX[idx] + nx * hw;
+      this.trailLeftY[k] = ptsY[idx] + ny * hw;
+      this.trailRightX[k] = ptsX[idx] - nx * hw;
+      this.trailRightY[k] = ptsY[idx] - ny * hw;
+    }
+
+    ctx.beginPath();
+    ctx.moveTo(this.trailLeftX[0], this.trailLeftY[0]);
+    for (let k = 1; k < n; k++) {
+      ctx.lineTo(this.trailLeftX[k], this.trailLeftY[k]);
+    }
+    for (let k = n - 1; k >= 0; k--) {
+      ctx.lineTo(this.trailRightX[k], this.trailRightY[k]);
+    }
+    ctx.closePath();
+    ctx.fill();
+
+    const tipIdx = startIdx + n - 1;
+    ctx.beginPath();
+    ctx.arc(ptsX[tipIdx], ptsY[tipIdx], maxHalfW, 0, Math.PI * 2);
+    ctx.fill();
   }
 
   private renderOrb(
@@ -1456,56 +2103,70 @@ export class Renderer {
     orb: Orb,
     skin: SkinSpec,
     overclockActive: boolean = false,
+    frenzyActive: boolean = false,
     timeS: number = 0,
-    bladePower: number = 0
+    bladePower: number = 0,
+    alpha: number = 1
   ): void {
-    const power = Math.max(0, Math.min(1, bladePower));
+    const interp = Math.max(0, Math.min(1, alpha));
+    const rx = orb.prevX + (orb.x - orb.prevX) * interp;
+    const ry = orb.prevY + (orb.y - orb.prevY) * interp;
+    const ringBuff = Math.max(0, (orb.damageMult ?? 1) - 1);
+    const power = Math.max(0.22, Math.min(1, bladePower + ringBuff * 0.5 + (frenzyActive ? 0.3 : 0)));
     const lowBounces = orb.bouncesLeft <= 2 || orb.overheatDraining;
     const trailColor = lowBounces
       ? '#f59e0b'
       : overclockActive || orb.isOverdrive
       ? '#22d3ee'
+      : frenzyActive
+      ? '#fb923c'
       : skin.trailColor;
-    const comboScale = 1 + Math.min(0.4, orb.comboCount * 0.025);
+    const comboScale = 1 + Math.min(0.45, orb.comboCount * 0.028 + ringBuff * 0.25);
 
-    // Luminous comet ribbon trail: longer, wider and brighter as the blade gets stronger
+    // Batched polygon comet ribbon trail (3 polygon fills instead of ~62 per-segment stroke calls)
     if (orb.trail.length > 1) {
-      const visiblePts = Math.round(12 + 16 * power);
-      const start = Math.max(1, orb.trail.length - visiblePts + 1);
-      const span = orb.trail.length - start + 1;
-      const widthMult = orb.radius * 1.2 * comboScale * (1 + 0.35 * power);
-      const alphaMult = 0.72 + 0.2 * power;
+      const visiblePts = Math.min(31, Math.round(14 + 14 * power));
+      const trailStart = Math.max(0, orb.trail.length - visiblePts);
+      const ptsN = orb.trail.length - trailStart;
+      for (let i = 0; i < ptsN; i++) {
+        this.trailPtsX[i] = orb.trail[trailStart + i].x;
+        this.trailPtsY[i] = orb.trail[trailStart + i].y;
+      }
+      // Anchor final point smoothly at the interpolated orb head
+      this.trailPtsX[ptsN - 1] = rx;
+      this.trailPtsY[ptsN - 1] = ry;
+
+      const halfWidth = orb.radius * 0.625 * comboScale * (1 + 0.3 * power);
       ctx.save();
-      ctx.lineCap = 'round';
-      ctx.strokeStyle = trailColor;
-      if (power >= 0.35) {
-        // Additive glow sheath for powered-up blades
-        ctx.globalCompositeOperation = 'lighter';
-        for (let i = start; i < orb.trail.length; i++) {
-          const prev = orb.trail[i - 1];
-          const curr = orb.trail[i];
-          const t = (i - start + 1) / span;
-          ctx.globalAlpha = t * 0.22 * power;
-          ctx.lineWidth = widthMult * t * 2.1;
-          ctx.beginPath();
-          ctx.moveTo(prev.x, prev.y);
-          ctx.lineTo(curr.x, curr.y);
-          ctx.stroke();
-        }
-        ctx.globalCompositeOperation = 'source-over';
-      }
-      for (let i = start; i < orb.trail.length; i++) {
-        const prev = orb.trail[i - 1];
-        const curr = orb.trail[i];
-        const t = (i - start + 1) / span;
-        ctx.globalAlpha = Math.min(1, t * alphaMult);
-        ctx.lineWidth = widthMult * t;
-        ctx.beginPath();
-        ctx.moveTo(prev.x, prev.y);
-        ctx.lineTo(curr.x, curr.y);
-        ctx.stroke();
-      }
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.fillStyle = trailColor;
+      ctx.globalAlpha = 0.2 + 0.14 * power;
+      this.drawTaperedRibbon(ctx, this.trailPtsX, this.trailPtsY, 0, ptsN, halfWidth * 1.9);
+
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.globalAlpha = 0.68 + 0.2 * power;
+      this.drawTaperedRibbon(ctx, this.trailPtsX, this.trailPtsY, 0, ptsN, halfWidth);
+
+      const coreStart = Math.max(0, ptsN - 6);
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.fillStyle = '#fffbeb';
+      ctx.globalAlpha = 0.55;
+      this.drawTaperedRibbon(ctx, this.trailPtsX, this.trailPtsY, coreStart, ptsN, halfWidth * 0.36);
       ctx.restore();
+    }
+
+    // Supercharged aura from Power Rings or Frenzy
+    if (ringBuff > 0 || frenzyActive) {
+      const glowR = orb.radius * (1.85 + ringBuff * 0.45);
+      this.drawGlow(
+        ctx,
+        frenzyActive ? 'orb_frenzy' : 'orb_ring',
+        frenzyActive ? 'rgba(251, 146, 60, 0.55)' : 'rgba(253, 224, 71, 0.5)',
+        undefined,
+        rx,
+        ry,
+        glowR
+      );
     }
 
     // Overclock spinning aura + cleave arc around live blades
@@ -1514,7 +2175,7 @@ export class Renderer {
       const cleaveArc = this.atlas.getAdditiveVfxSprite('cleave_arc');
       ctx.save();
       ctx.globalCompositeOperation = 'lighter';
-      ctx.translate(orb.x, orb.y);
+      ctx.translate(rx, ry);
       ctx.rotate(timeS * 7);
       if (overdriveRing) {
         const s = orb.radius * 3.5;
@@ -1530,18 +2191,65 @@ export class Renderer {
       ctx.restore();
     }
 
-    // Bounce energy perimeter arc
+    // Slamsurge manual precision charge glow
+    if (orb.slamSurgeTimer && orb.slamSurgeTimer > 0) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.92)';
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.arc(rx, ry, orb.radius + 9 + Math.sin(timeS * 28) * 2, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Bounce energy perimeter arc & skin signature aura
     const bounceRatio = Math.max(0, Math.min(1, orb.bouncesLeft / Math.max(1, orb.maxBounces)));
     ctx.save();
-    ctx.strokeStyle = lowBounces ? '#f59e0b' : overclockActive ? '#38bdf8' : '#ffe066';
-    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = lowBounces ? '#f59e0b' : overclockActive ? '#38bdf8' : ringBuff > 0 ? '#67e8f9' : '#ffe066';
+    ctx.lineWidth = 2.6;
     ctx.beginPath();
-    ctx.arc(orb.x, orb.y, orb.radius + 5, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * bounceRatio);
+    ctx.arc(rx, ry, orb.radius + 5, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * bounceRatio);
     ctx.stroke();
 
-    // Spinning sawblade sprite (prop_sawblade.webp)
-    ctx.translate(orb.x, orb.y);
-    ctx.rotate(orb.rotation);
+    // Signature skin aura accents so every unlocked blade feels distinct in flight
+    if (skin.passiveId === 'arc_discharge') {
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.strokeStyle = '#22d3ee';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      for (let i = 0; i < 4; i++) {
+        const a = timeS * 14 + (i * Math.PI) / 2;
+        const r1 = orb.radius * 1.1;
+        const r2 = orb.radius * 1.75;
+        ctx.moveTo(rx + Math.cos(a) * r1, ry + Math.sin(a) * r1);
+        ctx.lineTo(rx + Math.cos(a + 0.18) * ((r1 + r2) * 0.55), ry + Math.sin(a + 0.18) * ((r1 + r2) * 0.55));
+        ctx.lineTo(rx + Math.cos(a - 0.1) * r2, ry + Math.sin(a - 0.1) * r2);
+      }
+      ctx.stroke();
+      ctx.restore();
+    } else if (skin.passiveId === 'phase_cleave' || skin.passiveId === 'thermite_edge' || skin.passiveId === 'shatter_chill') {
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.strokeStyle = skin.trailColor;
+      ctx.globalAlpha = 0.62;
+      ctx.lineWidth = 2;
+      ctx.setLineDash([5, 5]);
+      ctx.beginPath();
+      ctx.arc(rx, ry, orb.radius + 8, timeS * 9, timeS * 9 + Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Subtle velocity squash-and-stretch along flight direction
+    const speedMag = Math.hypot(orb.vx, orb.vy);
+    const velAngle = Math.atan2(orb.vy, orb.vx);
+    const stretch = 1 + Math.min(0.11, (speedMag / 1400) * 0.11);
+    ctx.translate(rx, ry);
+    ctx.rotate(velAngle);
+    ctx.scale(stretch, 1 / Math.sqrt(stretch));
+    ctx.rotate(-velAngle + orb.rotation);
     const bladeTex = this.atlas.getPropSawblade(skin);
     if (bladeTex) {
       const size = orb.radius * 2.45;
@@ -1554,6 +2262,23 @@ export class Renderer {
     }
 
     ctx.restore();
+  }
+
+  private lerpHex(hexA: string, hexB: string, t: number): string {
+    const a = hexA.replace('#', '');
+    const b = hexB.replace('#', '');
+    if (a.length !== 6 || b.length !== 6) return hexA;
+    const clamped = Math.max(0, Math.min(1, t));
+    const ar = parseInt(a.slice(0, 2), 16);
+    const ag = parseInt(a.slice(2, 4), 16);
+    const ab = parseInt(a.slice(4, 6), 16);
+    const br = parseInt(b.slice(0, 2), 16);
+    const bg = parseInt(b.slice(2, 4), 16);
+    const bb = parseInt(b.slice(4, 6), 16);
+    const rr = Math.round(ar + (br - ar) * clamped);
+    const rg = Math.round(ag + (bg - ag) * clamped);
+    const rb = Math.round(ab + (bb - ab) * clamped);
+    return `rgb(${rr}, ${rg}, ${rb})`;
   }
 
   private hexToRgba(hex: string, alpha: number): string {

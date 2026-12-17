@@ -5,3 +5,9 @@ marketing-assets/.tmp-video/
 *.log
 .DS_Store
 Thumbs.db
+*.jks
+*.keystore
+android/keystore.properties
+android/local.properties
+.env
+.env.local

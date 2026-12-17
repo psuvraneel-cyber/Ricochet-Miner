@@ -20,10 +20,35 @@ export interface QuickUpgradeChip {
   affordable: boolean;
   /** 0..1 progress of current coins toward the cost (1 when affordable). */
   progress: number;
+  /** Short localized stat label, e.g. "DMG", "BNC". */
+  statTag: string;
   /** Compact before -> after stat text, e.g. "20 → 34". */
   delta: string;
   /** Keyboard shortcut shown on the chip (desktop strip). */
   hotkey?: string;
+}
+
+export function getUpgradeShortTag(id: UpgradeId): string {
+  switch (id) {
+    case 'damage':
+      return 'DMG';
+    case 'bounces':
+      return 'BNC';
+    case 'multiorb':
+      return 'BLD';
+    case 'orbsize':
+      return 'SIZE';
+    case 'luck':
+      return 'TNT%';
+    case 'orevalue':
+      return 'COIN';
+    case 'dronebay':
+      return 'DRONE';
+    case 'relicforge':
+      return 'RELIC';
+    case 'overclockcore':
+      return 'OC';
+  }
 }
 
 /** Relative value weights (lower = better buy for its cost); mirrors the playtest bot's priorities. */
@@ -105,6 +130,7 @@ export function pickQuickUpgrades(
       cost: o.cost,
       affordable: o.affordable,
       progress: o.affordable ? 1 : Math.max(0, Math.min(1, save.coins / Math.max(1, o.cost))),
+      statTag: getUpgradeShortTag(o.id),
       delta: describeUpgradeDelta(save, o.id, o.level),
     }))
     .sort((a, b) => Number(b.affordable) - Number(a.affordable) || a.cost - b.cost);
@@ -125,6 +151,7 @@ export function pickCoreUpgrades(save: SaveData, economy: EconomySystem, allowed
       cost,
       affordable,
       progress: affordable ? 1 : maxed ? 0 : Math.max(0, Math.min(1, save.coins / Math.max(1, cost))),
+      statTag: getUpgradeShortTag(u.id),
       delta: maxed ? 'MAX' : describeUpgradeDelta(save, u.id, level),
       hotkey: String(i + 1),
     };

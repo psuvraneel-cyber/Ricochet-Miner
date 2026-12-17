@@ -24,10 +24,10 @@ export const FIRST_SESSION = {
   /** First time the depth record passes this in the first biome: "boss gate ahead". */
   BOSS_AHEAD_DEPTH_M: 100,
   BOSS_GATE_DEPTH_M: 150,
-  /** For this long, new players see only the core game: no Frenzy, Overclock, drone, quests, skins tab, extra upgrades. */
-  FOCUS_S: 480,
-  /** Shaft contents unlock one step per completed run (see introStage). */
-  INTRO: { BUMPERS_FROM_RUN: 2, PICKUPS_FROM_RUN: 4, GRANITE_FROM_RUN: 4 },
+  /** For this long (2 min), new players see the focused HUD unless they finish Run 2 early. */
+  FOCUS_S: 120,
+  /** Shaft contents unlock quickly: Run 2 adds bumpers/pockets, Run 3 opens the full shaft. */
+  INTRO: { BUMPERS_FROM_RUN: 1, PICKUPS_FROM_RUN: 2, GRANITE_FROM_RUN: 2 },
 } as const;
 
 /** The upgrades a new player sees during the focus window: each one is a clear, visible jump. */
@@ -48,6 +48,16 @@ export class FirstSessionDirector {
   /** New players see only the core game for the first FOCUS_S seconds of the session. */
   isFocus(sessionElapsedS: number): boolean {
     return this.active && sessionElapsedS < FIRST_SESSION.FOCUS_S;
+  }
+
+  /**
+   * Unlocks full rig systems (Overclock, Drone, Quests, Skins, all upgrades) once the player
+   * either crosses FOCUS_S (120s) OR enters Biome 2 OR begins Run 3 (runsCompleted >= 2).
+   */
+  isFocusForRun(sessionElapsedS: number, runsCompleted: number, unlockedBiomeIndex: number): boolean {
+    if (!this.active) return false;
+    if (unlockedBiomeIndex >= 1 || runsCompleted >= 2) return false;
+    return sessionElapsedS < FIRST_SESSION.FOCUS_S;
   }
 
   /**

@@ -141,6 +141,7 @@ export class AudioEngine {
   private adSuspendTimer: ReturnType<typeof setTimeout> | null = null;
   private lastSoundTimes = new Map<string, number>();
   private activeVoices: ActiveVoiceEntry[] = [];
+  private speedMult = 1;
 
   constructor(
     initialMuted: boolean = false,
@@ -269,7 +270,12 @@ export class AudioEngine {
         window.AudioContext ||
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!Ctor) return null;
-      const ctx = new Ctor();
+      let ctx: AudioContext;
+      try {
+        ctx = new Ctor({ latencyHint: 'interactive' });
+      } catch {
+        ctx = new Ctor();
+      }
       this.ctx = ctx;
 
       // 0. Unified Master Bus -> Brickwall Safety Limiter -> destination
@@ -522,10 +528,15 @@ export class AudioEngine {
       : Date.now();
   }
 
+  setSpeedMultiplier(mult: number): void {
+    this.speedMult = Math.max(1, mult || 1);
+  }
+
   playSoundThrottled(soundId: string, minIntervalMs: number = DEFAULT_THROTTLE_MS): boolean {
     const now = this.getNowMs();
     const last = this.lastSoundTimes.get(soundId) ?? -Infinity;
-    if (now - last < minIntervalMs) {
+    const scaledInterval = minIntervalMs / Math.sqrt(Math.max(1, this.speedMult));
+    if (now - last < scaledInterval) {
       return false;
     }
     this.lastSoundTimes.set(soundId, now);
@@ -717,8 +728,13 @@ export class AudioEngine {
     const now = this.ctx.currentTime;
     const holdS = Math.max(0.05, durationMs / 1000);
     const g = this.musicDuckGain.gain;
-    g.cancelScheduledValues(now);
-    g.setValueAtTime(g.value, now);
+    const cancellable = g as unknown as { cancelAndHoldAtTime?: (t: number) => void };
+    if (typeof cancellable.cancelAndHoldAtTime === 'function') {
+      cancellable.cancelAndHoldAtTime(now);
+    } else {
+      g.cancelScheduledValues(now);
+      g.setValueAtTime(g.value, now);
+    }
     g.linearRampToValueAtTime(depthGain, now + 0.035);
     g.setValueAtTime(depthGain, now + holdS);
     g.linearRampToValueAtTime(1.0, now + holdS + 0.4);
@@ -1069,9 +1085,9 @@ export class AudioEngine {
     const velScale = Math.max(0.7, Math.min(1.3, speed / 900));
     const voicePri: VoicePriority = isPriority ? 3 : isMetal || isCrystal ? 1 : 0;
 
-    // Musical quantized pentatonic pitch climb (no linear microtonal clash)
-    const pentIdx = Math.min(8, Math.floor(Math.max(0, combo) / 2));
-    const comboRate = 1 + (pentatonicRate(pentIdx) - 1) * 0.32;
+    // Quantized major pentatonic pitch climb (0, +2, +4, +7, +9 semitones; no linear clash)
+    const pentIdx = Math.min(4, Math.floor(Math.max(0, combo) / 3));
+    const comboRate = pentatonicRate(pentIdx);
 
     const sampleKey =
       mat === 'boss_armor' || mat === 'granite' || mat === 'boss_shard' || mat === 'laser'
@@ -1379,6 +1395,65 @@ export class AudioEngine {
     osc.stop(now + 0.17);
   }
 
+  /** Soft wallet arrival sparkle tick when magnetized coins reach the coin pill. */
+  playCoinCollectTick(worldX?: number): void {
+    const s = this.ensureSfxContext();
+    if (!s || !this.playSoundThrottled('coin_arrive', 55)) return;
+    if (
+      this.playSample('sfx_coin', {
+        volume: 0.24,
+        rate: 1.24,
+        pitchSpread: 0.05,
+        worldX,
+        priority: 0,
+      })
+    ) {
+      return;
+    }
+    const { ctx, out } = s;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(1760 * this.pitchJitter(0.04), now);
+    gain.gain.setValueAtTime(0.05, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
+    osc.connect(gain).connect(out);
+    this.registerVoice(ctx, osc, gain, [], 0);
+    osc.start(now);
+    osc.stop(now + 0.085);
+  }
+
+  /** Ascending summary tally tick synced with RunSummaryModal coin count-up animation. */
+  playSummaryTick(progress01: number = 0): void {
+    const s = this.ensureSfxContext();
+    if (!s || !this.playSoundThrottled('summary_tick', 52)) return;
+    const clamped = Math.max(0, Math.min(1, progress01));
+    const rate = 0.96 + clamped * 0.36;
+    if (
+      this.playSample('sfx_coin', {
+        volume: 0.22,
+        rate,
+        pitchSpread: 0.01,
+        priority: 1,
+      })
+    ) {
+      return;
+    }
+    const { ctx, out } = s;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(920 * rate, now);
+    gain.gain.setValueAtTime(0.045, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
+    osc.connect(gain).connect(out);
+    this.registerVoice(ctx, osc, gain, [], 1);
+    osc.start(now);
+    osc.stop(now + 0.07);
+  }
+
   /** Upward sweep stinger when Frenzy kicks in. */
   playRiser(): void {
     const s = this.ensureSfxContext();
@@ -1575,17 +1650,19 @@ export class AudioEngine {
     if (!s || !this.playSoundThrottled('weakPointLock', 200)) return;
     const { ctx, out } = s;
     const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(987.77, now);
-    osc.frequency.setValueAtTime(1479.98, now + 0.04);
-    gain.gain.setValueAtTime(0.08, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
-    osc.connect(gain).connect(out);
-    this.registerVoice(ctx, osc, gain, [], 2);
-    osc.start(now);
-    osc.stop(now + 0.15);
+    [987.77, 1479.98, 1975.53].forEach((freq, idx) => {
+      const t = now + idx * 0.032;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = idx === 2 ? 'triangle' : 'sine';
+      osc.frequency.setValueAtTime(freq, t);
+      gain.gain.setValueAtTime(idx === 2 ? 0.075 : 0.06, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.11);
+      osc.connect(gain).connect(out);
+      this.registerVoice(ctx, osc, gain, [], 2);
+      osc.start(t);
+      osc.stop(t + 0.12);
+    });
   }
 
   playBossPhase2(): void {
@@ -1594,21 +1671,23 @@ export class AudioEngine {
     this.duck(500, 0.55);
     const { ctx, out } = s;
     const now = ctx.currentTime;
-    const saw = ctx.createOscillator();
-    const filter = ctx.createBiquadFilter();
-    const gain = ctx.createGain();
-    saw.type = 'sawtooth';
-    saw.frequency.setValueAtTime(110, now);
-    saw.frequency.exponentialRampToValueAtTime(220, now + 0.42);
-    filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(420, now);
-    filter.frequency.exponentialRampToValueAtTime(1900, now + 0.35);
-    gain.gain.setValueAtTime(0.18, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.46);
-    saw.connect(filter).connect(gain).connect(out);
-    this.registerVoice(ctx, saw, gain, [filter], 3);
-    saw.start(now);
-    saw.stop(now + 0.48);
+    [110, 164.81].forEach((rootFreq, idx) => {
+      const saw = ctx.createOscillator();
+      const filter = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+      saw.type = 'sawtooth';
+      saw.frequency.setValueAtTime(rootFreq, now);
+      saw.frequency.exponentialRampToValueAtTime(rootFreq * 1.98, now + 0.44);
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(380, now);
+      filter.frequency.exponentialRampToValueAtTime(2200, now + 0.36);
+      gain.gain.setValueAtTime(idx === 0 ? 0.16 : 0.09, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.48);
+      saw.connect(filter).connect(gain).connect(out);
+      this.registerVoice(ctx, saw, gain, [filter], 3);
+      saw.start(now);
+      saw.stop(now + 0.5);
+    });
   }
 
   playBossShardSpawn(): void {
@@ -2237,5 +2316,129 @@ export class AudioEngine {
     this.registerVoice(ctx, osc, gain, [], 2);
     osc.start(now);
     osc.stop(now + 0.11);
+  }
+
+  playPowerRing(stackCount: number = 1, worldX?: number): void {
+    const s = this.ensureSfxContext();
+    if (!s || !this.playSoundThrottled('powerRing', 75)) return;
+    const { ctx, out } = s;
+    const dest = this.createPannedDest(ctx, out, worldX);
+    const now = ctx.currentTime;
+    const baseStep = Math.min(6, Math.max(0, stackCount - 1));
+    const f1 = PENTATONIC_HZ[baseStep] ?? 523.25;
+    const f2 = PENTATONIC_HZ[Math.min(PENTATONIC_HZ.length - 1, baseStep + 2)] ?? 783.99;
+    const f3 = f1 * 2;
+    [f1, f2, f3].forEach((freq, idx) => {
+      const t = now + idx * 0.032;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = idx === 2 ? 'triangle' : 'sine';
+      osc.frequency.setValueAtTime(freq, t);
+      osc.frequency.exponentialRampToValueAtTime(freq * 1.025, t + 0.16);
+      gain.gain.setValueAtTime(idx === 2 ? 0.075 : 0.105, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.19);
+      osc.connect(gain).connect(dest);
+      this.registerVoice(ctx, osc, gain, [], 2);
+      osc.start(t);
+      osc.stop(t + 0.21);
+    });
+  }
+
+  playGeodeShatter(worldX?: number): void {
+    const s = this.ensureSfxContext();
+    if (!s || !this.playSoundThrottled('geodeShatter', 90)) return;
+    this.playSample('sfx_break_crystal', { volume: 0.72, rate: 1.15, pitchSpread: 0.06, priority: 2, worldX });
+    const { ctx, out } = s;
+    const dest = this.createPannedDest(ctx, out, worldX);
+    const now = ctx.currentTime;
+    [1046.5, 1318.51, 1760].forEach((freq, idx) => {
+      const t = now + idx * 0.028;
+      const osc = ctx.createOscillator();
+      const filter = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(freq, t);
+      filter.Q.setValueAtTime(2.5, t);
+      osc.frequency.setValueAtTime(freq, t);
+      gain.gain.setValueAtTime(0.09, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.17);
+      osc.connect(filter).connect(gain).connect(dest);
+      this.registerVoice(ctx, osc, gain, [filter], 2);
+      osc.start(t);
+      osc.stop(t + 0.19);
+    });
+  }
+
+  playBumperNova(worldX?: number): void {
+    const s = this.ensureSfxContext();
+    if (!s || !this.playSoundThrottled('bumperNova', 120)) return;
+    const { ctx, out } = s;
+    const dest = this.createPannedDest(ctx, out, worldX);
+    const now = ctx.currentTime;
+    const sub = ctx.createOscillator();
+    const sGain = ctx.createGain();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(210, now);
+    sub.frequency.exponentialRampToValueAtTime(60, now + 0.24);
+    sGain.gain.setValueAtTime(0.18, now);
+    sGain.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
+    sub.connect(sGain).connect(out);
+    this.registerVoice(ctx, sub, sGain, [], 2);
+    sub.start(now);
+    sub.stop(now + 0.27);
+
+    const chime = ctx.createOscillator();
+    const cFilter = ctx.createBiquadFilter();
+    const cGain = ctx.createGain();
+    chime.type = 'triangle';
+    chime.frequency.setValueAtTime(659.25, now);
+    chime.frequency.exponentialRampToValueAtTime(1318.51, now + 0.18);
+    cFilter.type = 'bandpass';
+    cFilter.frequency.setValueAtTime(1400, now);
+    cGain.gain.setValueAtTime(0.10, now);
+    cGain.gain.exponentialRampToValueAtTime(0.001, now + 0.20);
+    chime.connect(cFilter).connect(cGain).connect(dest);
+    this.registerVoice(ctx, chime, cGain, [cFilter], 2);
+    chime.start(now);
+    chime.stop(now + 0.21);
+  }
+
+  playShardReroll(): void {
+    const s = this.ensureSfxContext();
+    if (!s || !this.playSoundThrottled('shardReroll', 120)) return;
+    const { ctx, out } = s;
+    const now = ctx.currentTime;
+    [587.33, 783.99, 1046.5, 1318.51].forEach((freq, idx) => {
+      const t = now + idx * 0.038;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, t);
+      gain.gain.setValueAtTime(0.085, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+      osc.connect(gain).connect(out);
+      this.registerVoice(ctx, osc, gain, [], 2);
+      osc.start(t);
+      osc.stop(t + 0.15);
+    });
+  }
+
+  playAimLock(): void {
+    const s = this.ensureSfxContext();
+    if (!s || !this.playSoundThrottled('aimLock', 140)) return;
+    const { ctx, out } = s;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(1180, now);
+    osc.frequency.exponentialRampToValueAtTime(1560, now + 0.03);
+    gain.gain.setValueAtTime(0.032, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.04);
+    osc.connect(gain).connect(out);
+    this.registerVoice(ctx, osc, gain, [], 1);
+    osc.start(now);
+    osc.stop(now + 0.05);
   }
 }

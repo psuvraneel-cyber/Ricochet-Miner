@@ -105,18 +105,20 @@ function kindsFor(opts: { introStage?: number; noOverclockPickups?: boolean; see
 }
 
 describe('v2 first 3 minutes: one new thing at a time', () => {
-  it('runs 1-2: stone, gold and TNT only (no bumpers, pickups or granite)', () => {
-    for (const stage of [0, 1]) {
-      const k = kindsFor({ introStage: stage });
-      expect(k.has('tnt') && k.has('ore') && k.has('strata')).toBe(true);
-      for (const banned of ['bumper', 'granite', 'pickup_split', 'pickup_magnet', 'pickup_overclock']) expect(k.has(banned), `stage ${stage} ${banned}`).toBe(false);
+  it('run 1: stone, gold and TNT only; run 2 opens bumpers + curated pockets without pickups/granite; run 3+ is the full shaft', () => {
+    const s0 = kindsFor({ introStage: 0 });
+    expect(s0.has('tnt') && s0.has('ore') && s0.has('strata')).toBe(true);
+    for (const banned of ['bumper', 'granite', 'pickup_split', 'pickup_magnet', 'pickup_overclock']) {
+      expect(s0.has(banned), `stage 0 ${banned}`).toBe(false);
     }
-  });
 
-  it('run 3 adds bumpers; run 5 on is the full shaft', () => {
-    const s2 = kindsFor({ introStage: 2 });
-    expect(s2.has('bumper')).toBe(true);
-    expect(s2.has('granite')).toBe(false);
+    const s1 = kindsFor({ introStage: 1 });
+    expect(s1.has('bumper')).toBe(true);
+    expect(s1.has('granite')).toBe(false);
+    for (const banned of ['pickup_split', 'pickup_magnet', 'pickup_overclock']) {
+      expect(s1.has(banned), `stage 1 ${banned}`).toBe(false);
+    }
+
     const full = kindsFor({});
     expect(full.has('bumper') && full.has('granite')).toBe(true);
     expect([...full].some((x) => x.startsWith('pickup_'))).toBe(true);
@@ -127,14 +129,17 @@ describe('v2 first 3 minutes: one new thing at a time', () => {
     expect(kindsFor({ noOverclockPickups: true, seeds: Array.from({ length: 30 }, (_, i) => i + 1) }).has('pickup_overclock')).toBe(false);
   });
 
-  it('intro stage follows completed runs and stops once the shaft is complete', () => {
+  it('intro stage unlocks full shaft by Run 3 (runsCompleted >= 2) and full rig by Run 3 / 120s', () => {
     const d = new FirstSessionDirector(0);
-    expect([0, 1, 2, 3].map((r) => d.introStage(r))).toEqual([0, 1, 2, 3]);
+    expect([0, 1].map((r) => d.introStage(r))).toEqual([0, 1]);
     expect(d.introStage(FIRST_SESSION.INTRO.PICKUPS_FROM_RUN)).toBeUndefined();
     expect(new FirstSessionDirector(50).introStage(0)).toBeUndefined();
+    expect(d.isFocusForRun(30, 1, 0)).toBe(true);
+    expect(d.isFocusForRun(30, 2, 0)).toBe(false);
+    expect(d.isFocusForRun(120, 0, 0)).toBe(false);
   });
 
-  it('focus window: 8 minutes for new players only', () => {
+  it('focus window: 120 seconds for new players only', () => {
     expect(new FirstSessionDirector(0).isFocus(FIRST_SESSION.FOCUS_S - 1)).toBe(true);
     expect(new FirstSessionDirector(0).isFocus(FIRST_SESSION.FOCUS_S)).toBe(false);
     expect(new FirstSessionDirector(50).isFocus(0)).toBe(false);

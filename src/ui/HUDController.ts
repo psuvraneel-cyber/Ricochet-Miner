@@ -31,6 +31,13 @@ export class HUDController {
   private topEl: HTMLElement;
   private depthEl: HTMLElement;
   private coinsEl: HTMLElement;
+  private coinsPillEl: HTMLElement | null = null;
+  private shardsPillEl: HTMLElement | null = null;
+  private shardsEl: HTMLElement | null = null;
+  private lastDisplayedCoins = -1;
+  private lastBumpMs = 0;
+  private lastPerkSig = '';
+  private aimStatsPillEl: HTMLElement;
   private biomeEl: HTMLElement;
   private crestPillEl: HTMLElement;
   private crestTextEl: HTMLElement;
@@ -77,6 +84,12 @@ export class HUDController {
   private overclockBtn: HTMLButtonElement;
   private overclockStatusEl: HTMLElement;
   private perkStripEl: HTMLElement;
+  private anomalyPillEl: HTMLElement;
+  private frenzyMeterEl: HTMLElement;
+  private frenzyMeterFillEl: HTMLElement;
+  private topStackEl: HTMLElement;
+  private stackClearY = 120;
+  private lastStackSig = '';
   private leaderboardBtn: HTMLButtonElement;
   private userPillEl: HTMLElement;
 
@@ -85,6 +98,7 @@ export class HUDController {
 
     const topStack = document.createElement('div');
     topStack.className = 'rm-hud-stack';
+    this.topStackEl = topStack;
     this.root.appendChild(topStack);
 
     this.topEl = document.createElement('div');
@@ -92,8 +106,9 @@ export class HUDController {
     this.topEl.innerHTML = `
       <div class="rm-pill-row">
         <div class="rm-pill">${svgIcon('coin')} <span data-hud="coins">0</span></div>
+        <div class="rm-pill" data-hud="shards-pill" style="display:none;border-color:#c084fc;color:#e9d5ff;">${svgIcon('gem')} <span data-hud="shards">0</span></div>
         <div class="rm-pill">${svgIcon('pickaxe')} <span data-hud="depth">0m</span></div>
-        <div class="rm-pill"><span data-hud="biome">Sunlit Quarry</span></div>
+        <div class="rm-pill" data-hud="biome-pill"><span data-hud="biome">Sunlit Quarry</span></div>
         <div class="rm-ascension-crest-pill" data-hud="crest-pill" style="display:none;">
           <img src="${UI_ICONS.badgeAscensionStar}" style="width:16px;height:16px;object-fit:contain;" alt="" />
           <span data-hud="crest-text">TIER I</span>
@@ -115,6 +130,21 @@ export class HUDController {
     this.perkStripEl.className = 'rm-perk-strip';
     this.perkStripEl.style.display = 'none';
     topStack.appendChild(this.perkStripEl);
+
+    this.anomalyPillEl = document.createElement('div');
+    this.anomalyPillEl.className = 'rm-anomaly-pill';
+    this.anomalyPillEl.style.display = 'none';
+    topStack.appendChild(this.anomalyPillEl);
+
+    this.frenzyMeterEl = document.createElement('div');
+    this.frenzyMeterEl.className = 'rm-frenzy-meter';
+    this.frenzyMeterEl.style.display = 'none';
+    this.frenzyMeterEl.innerHTML = `
+      <span class="rm-frenzy-meter-lbl">${i18n.t('frenzy_charge')}</span>
+      <span class="rm-frenzy-meter-track"><span class="rm-frenzy-meter-fill" style="width:0%;"></span></span>
+    `;
+    topStack.appendChild(this.frenzyMeterEl);
+    this.frenzyMeterFillEl = this.frenzyMeterEl.querySelector('.rm-frenzy-meter-fill')!;
 
     this.bossRowEl = document.createElement('div');
     this.bossRowEl.className = 'rm-boss-row';
@@ -155,7 +185,15 @@ export class HUDController {
     this.gateHpFillEl = this.gateHpBarEl.querySelector('[data-hud="gate-hp-fill"]')!;
 
     this.coinsEl = this.topEl.querySelector('[data-hud="coins"]')!;
+    this.coinsPillEl = this.coinsEl.closest('.rm-pill');
+    this.shardsPillEl = this.topEl.querySelector('[data-hud="shards-pill"]');
+    this.shardsEl = this.topEl.querySelector('[data-hud="shards"]');
     this.depthEl = this.topEl.querySelector('[data-hud="depth"]')!;
+
+    this.aimStatsPillEl = document.createElement('div');
+    this.aimStatsPillEl.className = 'rm-aim-stats-pill';
+    this.aimStatsPillEl.style.display = 'none';
+    this.root.appendChild(this.aimStatsPillEl);
     this.biomeEl = this.topEl.querySelector('[data-hud="biome"]')!;
     this.crestPillEl = this.topEl.querySelector('[data-hud="crest-pill"]')!;
     this.crestTextEl = this.topEl.querySelector('[data-hud="crest-text"]')!;
@@ -185,7 +223,7 @@ export class HUDController {
         <img src="${UI_ICONS.skillOverclock}" class="rm-skill-ico" alt="" />
         <span class="rm-skill-col">
           <span data-lbl="overclock">${i18n.t('skill_overclock')}</span>
-          <span class="rm-skill-sub" data-hud="overclock-lbl">READY [E]</span>
+          <span class="rm-skill-sub" data-hud="overclock-lbl">${i18n.t('ready_key').replace('{key}', 'E')}</span>
         </span>
       </button>
       <button class="rm-btn" data-interactive="true" data-hud="speed">${svgIcon('fastForward')} <span data-lbl="speed">${i18n.t('fast_forward')}</span></button>
@@ -318,16 +356,20 @@ export class HUDController {
     set('[data-lbl="magpulse"]', i18n.t('skill_magpulse'));
     set('[data-lbl="overclock"]', i18n.t('skill_overclock'));
     set('[data-lbl="leaderboard"]', i18n.t('leaderboard'));
+    const fLbl = this.frenzyMeterEl.querySelector('.rm-frenzy-meter-lbl');
+    if (fLbl) fLbl.textContent = i18n.t('frenzy_charge');
   }
 
   update(params: {
     coins: number;
+    shards?: number;
     depthMeters: number;
     biomeName: string;
     bouncesLeft: number;
     isTitle: boolean;
     isRunning: boolean;
     isAiming: boolean;
+    aimSummaryText?: string;
     aimMode: 'slingshot' | 'direct';
     muted: boolean;
     speedMult: number;
@@ -357,6 +399,11 @@ export class HUDController {
     supportsLeaderboard?: boolean;
     /** Daily Gold Rush state: null hides the button. */
     goldRush?: { available: boolean; armed: boolean; countdown: string } | null;
+    /** Active Shaft Anomaly badge (shown when a modifier is active on the current shaft). */
+    anomaly?: { name: string; desc: string; color: string } | null;
+    /** 0..1 Frenzy buildup during flight (or null to hide). */
+    frenzyProgress?: number | null;
+    frenzyActive?: boolean;
   }): void {
     this.topEl.style.display = params.isTitle ? 'none' : 'flex';
     this.bossRowEl.style.display = params.isTitle ? 'none' : 'flex';
@@ -386,9 +433,44 @@ export class HUDController {
       this.gateHpBarEl.classList.remove('critical');
     }
 
-    this.coinsEl.textContent = formatCompact(params.coins);
-    this.depthEl.textContent = formatMeters(params.depthMeters);
-    this.biomeEl.textContent = params.biomeName;
+    const nextCoinsText = formatCompact(params.coins);
+    if (this.coinsEl.textContent !== nextCoinsText) {
+      this.coinsEl.textContent = nextCoinsText;
+    }
+    if (this.shardsPillEl && this.shardsEl) {
+      const shardsVal = params.shards ?? 0;
+      if (shardsVal > 0 && !params.isTitle) {
+        this.shardsPillEl.style.display = 'inline-flex';
+        const st = String(shardsVal);
+        if (this.shardsEl.textContent !== st) this.shardsEl.textContent = st;
+      } else {
+        this.shardsPillEl.style.display = 'none';
+      }
+    }
+    if (this.lastDisplayedCoins >= 0 && params.coins > this.lastDisplayedCoins && this.coinsPillEl) {
+      this.pulseCoinsPill();
+    }
+    this.lastDisplayedCoins = params.coins;
+    if (!params.isTitle && params.isAiming && params.aimSummaryText) {
+      this.aimStatsPillEl.style.display = 'block';
+      if (this.aimStatsPillEl.textContent !== params.aimSummaryText) {
+        this.aimStatsPillEl.textContent = params.aimSummaryText;
+      }
+    } else {
+      this.aimStatsPillEl.style.display = 'none';
+    }
+    const compactPortrait = this.root.clientWidth > 0 && (this.root.clientWidth < 900 || this.root.clientHeight > this.root.clientWidth * 1.05);
+    const depthStr = formatMeters(params.depthMeters);
+    const biomePill = this.topEl.querySelector('[data-hud="biome-pill"]') as HTMLElement | null;
+    if (compactPortrait) {
+      const merged = `${depthStr} · ${params.biomeName}`;
+      if (this.depthEl.textContent !== merged) this.depthEl.textContent = merged;
+      if (biomePill) biomePill.style.display = 'none';
+    } else {
+      if (this.depthEl.textContent !== depthStr) this.depthEl.textContent = depthStr;
+      if (biomePill) biomePill.style.display = 'inline-flex';
+      if (this.biomeEl.textContent !== params.biomeName) this.biomeEl.textContent = params.biomeName;
+    }
     if (this.lastMuted !== params.muted) {
       this.lastMuted = params.muted;
       this.muteBtn.innerHTML = svgIcon(params.muted ? 'soundOff' : 'soundOn');
@@ -456,7 +538,9 @@ export class HUDController {
       this.overclockBtn.classList.add('active');
       this.overclockBtn.classList.remove('ready');
     } else if (ocCharges > 0) {
-      this.overclockStatusEl.textContent = this.touchInput ? i18n.t('ready_short') : `${i18n.t('ready_short')} [E]`;
+      this.overclockStatusEl.textContent = this.touchInput
+        ? i18n.t('ready_short')
+        : i18n.t('ready_key').replace('{key}', 'E');
       this.overclockBtn.disabled = false;
       this.overclockBtn.classList.remove('active');
       this.overclockBtn.classList.add('ready');
@@ -467,19 +551,72 @@ export class HUDController {
       this.overclockBtn.classList.remove('active', 'ready');
     }
 
-    // Active Relic Perks Strip
+    // Active Relic Perks Strip (dirty-checked to avoid per-frame innerHTML DOM churn)
     const perks = params.activePerks ?? [];
     if (!params.isTitle && perks.length > 0) {
       this.perkStripEl.style.display = 'flex';
-      this.perkStripEl.innerHTML = perks
-        .map(
-          ({ spec, stacks }) =>
-            `<span class="rm-perk-pill" style="border-color:${spec.accentColor};">${svgIcon(spec.icon)} ${i18n.t(spec.nameKey as TranslationKey)}${stacks > 1 ? ` x${stacks}` : ''}</span>`
-        )
-        .join('');
+      const perkSig = perks.map((p) => `${p.spec.id}:${p.stacks}`).join(',');
+      if (perkSig !== this.lastPerkSig) {
+        this.lastPerkSig = perkSig;
+        this.perkStripEl.innerHTML = perks
+          .map(
+            ({ spec, stacks }) =>
+              `<span class="rm-perk-pill" style="border-color:${spec.accentColor};">${svgIcon(spec.icon)} ${i18n.t(spec.nameKey as TranslationKey)}${stacks > 1 ? ` x${stacks}` : ''}</span>`
+          )
+          .join('');
+      }
     } else {
       this.perkStripEl.style.display = 'none';
+      this.lastPerkSig = '';
     }
+
+    // Active Shaft Anomaly Pill
+    if (!params.isTitle && params.anomaly) {
+      this.anomalyPillEl.style.display = 'inline-flex';
+      this.anomalyPillEl.style.borderColor = params.anomaly.color;
+      this.anomalyPillEl.textContent = `${i18n.t('anomaly_label')}: ${params.anomaly.name} (${params.anomaly.desc})`;
+    } else {
+      this.anomalyPillEl.style.display = 'none';
+    }
+
+    // Frenzy Heat Meter (visible during RUNNING when Frenzy is unlocked)
+    if (!params.isTitle && params.isRunning && typeof params.frenzyProgress === 'number') {
+      this.frenzyMeterEl.style.display = 'inline-flex';
+      const pct = Math.max(0, Math.min(100, Math.round(params.frenzyProgress * 100)));
+      this.frenzyMeterFillEl.style.width = `${pct}%`;
+      this.frenzyMeterEl.classList.toggle('hot', Boolean(params.frenzyActive));
+    } else {
+      this.frenzyMeterEl.style.display = 'none';
+      this.frenzyMeterEl.classList.remove('hot');
+    }
+
+    // Recompute topStack bottom only when visible pills/rows or viewport width change
+    const stackSig = `${params.isTitle}|${params.isRunning}|${Boolean(params.anomaly)}|${typeof params.frenzyProgress === 'number'}|${perks.length > 0}|${Boolean(params.activeGate)}|${Boolean(params.playerName)}|${this.root.clientWidth}`;
+    if (stackSig !== this.lastStackSig) {
+      this.lastStackSig = stackSig;
+      const bottom = this.topStackEl.offsetTop + this.topStackEl.offsetHeight;
+      if (bottom > 0) {
+        this.stackClearY = bottom;
+        this.root.style.setProperty('--rm-stack-bottom', `${bottom}px`);
+      }
+    }
+  }
+
+  getStackClearY(): number {
+    return this.stackClearY;
+  }
+
+  pulseCoinsPill(minIntervalMs: number = 220): void {
+    if (!this.coinsPillEl) return;
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (nowMs - this.lastBumpMs < minIntervalMs) return;
+    this.lastBumpMs = nowMs;
+    this.coinsPillEl.classList.remove('rm-coin-bump');
+    requestAnimationFrame(() => this.coinsPillEl?.classList.add('rm-coin-bump'));
+  }
+
+  getCoinsPillRect(): DOMRect | null {
+    return this.coinsPillEl ? this.coinsPillEl.getBoundingClientRect() : null;
   }
 
   /** Touch devices get no keyboard hints ([SPACE]/[E] mean nothing on a phone). */
@@ -518,5 +655,13 @@ export class HUDController {
       this.toastEl.style.display = 'none';
       this.toastTimer = null;
     }, durationMs);
+  }
+
+  hideToast(): void {
+    if (this.toastTimer !== null) {
+      window.clearTimeout(this.toastTimer);
+      this.toastTimer = null;
+    }
+    this.toastEl.style.display = 'none';
   }
 }

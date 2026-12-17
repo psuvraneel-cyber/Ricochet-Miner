@@ -67,4 +67,30 @@ describe('SaveManager & Cloud Conflict Resolution', () => {
     expect(reloaded.coins).toBe(0);
     expect(reloaded.maxDepthMeters).toBe(0);
   });
+
+  it('preserves adsRemoved across local and cloud save conflicts regardless of coin lead', () => {
+    const localPurchased = createDefaultSave(1000);
+    localPurchased.totalCoinsEarned = 200;
+    localPurchased.adsRemoved = true;
+
+    const richerCloud = createDefaultSave(2000);
+    richerCloud.totalCoinsEarned = 9000;
+    richerCloud.adsRemoved = false;
+
+    const mergedFromCloudWin = resolveSaveConflict(localPurchased, richerCloud);
+    expect(mergedFromCloudWin.totalCoinsEarned).toBe(9000);
+    expect(mergedFromCloudWin.adsRemoved).toBe(true);
+
+    const richerLocal = createDefaultSave(2000);
+    richerLocal.totalCoinsEarned = 12000;
+    richerLocal.adsRemoved = false;
+
+    const cloudPurchased = createDefaultSave(1500);
+    cloudPurchased.totalCoinsEarned = 500;
+    cloudPurchased.adsRemoved = true;
+
+    const mergedFromLocalWin = resolveSaveConflict(richerLocal, cloudPurchased);
+    expect(mergedFromLocalWin.totalCoinsEarned).toBe(12000);
+    expect(mergedFromLocalWin.adsRemoved).toBe(true);
+  });
 });

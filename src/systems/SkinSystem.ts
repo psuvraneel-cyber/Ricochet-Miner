@@ -66,6 +66,30 @@ export class SkinSystem {
     return true;
   }
 
+  getShardUnlockCost(skin: SkinSpec): number {
+    if (skin.id === 'steel_sawblade') return 0;
+    if (skin.id === 'void_reaper') return 15;
+    if (skin.category === 'coin_or_ad') return 8;
+    return 10;
+  }
+
+  canUnlockWithShards(save: SaveData, skinId: string): boolean {
+    const skin = SKINS.find((s) => s.id === skinId);
+    if (!skin || save.unlockedSkins.includes(skinId) || skin.id === 'steel_sawblade') return false;
+    return save.shards >= this.getShardUnlockCost(skin);
+  }
+
+  unlockWithShards(save: SaveData, skinId: string): boolean {
+    const skin = SKINS.find((s) => s.id === skinId);
+    if (!skin || save.unlockedSkins.includes(skinId) || skin.id === 'steel_sawblade') return false;
+    const cost = this.getShardUnlockCost(skin);
+    if (save.shards < cost) return false;
+    save.shards -= cost;
+    save.unlockedSkins.push(skinId);
+    save.equippedSkin = skinId;
+    return true;
+  }
+
   addRvProgress(save: SaveData, skinId: string): boolean {
     const skin = SKINS.find((s) => s.id === skinId);
     if (!skin || save.unlockedSkins.includes(skinId) || !skin.rvCost) return false;

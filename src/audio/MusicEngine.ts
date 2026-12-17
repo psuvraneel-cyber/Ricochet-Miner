@@ -342,6 +342,7 @@ export class MusicEngine {
 
   private modalFilter: BiquadFilterNode | null = null;
   private modalGain: GainNode | null = null;
+  private bgmStateFilter: BiquadFilterNode | null = null;
   private rhythmDryBus: GainNode | null = null;
   private harmonyBus: GainNode | null = null;
   private melodyBus: GainNode | null = null;
@@ -446,6 +447,12 @@ export class MusicEngine {
     melodyFilter.frequency.setValueAtTime(BIOME_THEMES[this.activeBiomeIndex].cutoffChill, now);
     melodyFilter.Q.setValueAtTime(0.6, now);
 
+    const bgmStateFilter = this.ctx.createBiquadFilter();
+    bgmStateFilter.type = 'lowpass';
+    bgmStateFilter.frequency.setValueAtTime(this.getTargetBgmCutoff(), now);
+    bgmStateFilter.Q.setValueAtTime(0.65, now);
+    bgmStateFilter.connect(modalFilter);
+
     melodyBus.connect(melodyFilter);
     melodyFilter.connect(modalFilter);
 
@@ -479,6 +486,7 @@ export class MusicEngine {
     this.harmonyBus = harmonyBus;
     this.melodyBus = melodyBus;
     this.melodyFilter = melodyFilter;
+    this.bgmStateFilter = bgmStateFilter;
 
     this.rhythmPanCenter = rhythmDryBus;
     this.rhythmPanLeft = this.createStaticPan(rhythmDryBus, -0.28);
@@ -603,19 +611,31 @@ export class MusicEngine {
   }
 
   setGameState(state: GameState, bossActive: boolean = false): void {
+    const bossChanged = bossActive !== this.bossActive;
     this.bossActive = bossActive;
     const modal = isModalState(state);
-    if (modal !== this.modalMuffled) {
+    if (modal !== this.modalMuffled || bossChanged) {
       this.modalMuffled = modal;
       this.syncModalFilter();
     }
     this.setIntensity(gameStateToMusicIntensity(state));
+    if (bossChanged) {
+      this.syncMasterFilterCutoff();
+    }
+  }
+
+  getBgmStateFilterFreq(): number | null {
+    return this.bgmStateFilter ? this.bgmStateFilter.frequency.value : null;
+  }
+
+  private getTargetBgmCutoff(): number {
+    return this.activeIntensity === 'running' || this.bossActive || this.hypeActive ? 18000 : 2600;
   }
 
   setIntensity(intensity: MusicIntensity): void {
     if (intensity === this.pendingIntensity && intensity === this.activeIntensity) return;
     this.pendingIntensity = intensity;
-    if (!this.running) {
+    if (!this.running || this.customDeckActive) {
       this.activeIntensity = intensity;
       this.syncMasterFilterCutoff();
     }
@@ -757,7 +777,7 @@ export class MusicEngine {
       gain.gain.setValueAtTime(1.0, now);
     }
     src.connect(gain);
-    gain.connect(dest);
+    gain.connect(this.bgmStateFilter ?? dest);
 
     const deck: CustomDeckHandle = {
       source: src,
@@ -834,14 +854,17 @@ export class MusicEngine {
     if (!this.ctx || !this.modalFilter || !this.modalGain) return;
     const now = this.ctx.currentTime;
     this.modalFilter.frequency.setTargetAtTime(this.modalMuffled ? 780 : 18000, now, 0.14);
-    this.modalGain.gain.setTargetAtTime((this.modalMuffled ? 0.58 : 1.0) * (this.hypeActive ? HYPE_GAIN : 1), now, 0.14);
+    const baseGain = this.modalMuffled ? 0.58 : 1.0;
+    const energyLift = this.hypeActive ? HYPE_GAIN : this.bossActive && !this.modalMuffled ? 1.12 : 1;
+    this.modalGain.gain.setTargetAtTime(baseGain * energyLift, now, 0.14);
   }
 
-  /** Lift the music during Frenzy (gain only, so MP3 deck scheduling stays in sync). */
+  /** Lift the music during Frenzy (brightens synth filter + opens MP3 hype gain). */
   setHype(active: boolean): void {
     if (active === this.hypeActive) return;
     this.hypeActive = active;
     this.syncModalFilter();
+    this.syncMasterFilterCutoff();
   }
 
   isHypeActive(): boolean {
@@ -851,13 +874,18 @@ export class MusicEngine {
   private syncMasterFilterCutoff(): void {
     if (!this.ctx || !this.melodyFilter) return;
     const theme = BIOME_THEMES[this.activeBiomeIndex];
-    const cutoff =
+    const baseCutoff =
       this.activeIntensity === 'running'
         ? theme.cutoffRun
         : this.activeIntensity === 'aiming'
           ? theme.cutoffAim
           : theme.cutoffChill;
+    const cutoff = this.hypeActive ? Math.min(14000, baseCutoff * 1.4) : baseCutoff;
     this.melodyFilter.frequency.setTargetAtTime(cutoff, this.ctx.currentTime, 0.2);
+
+    if (this.bgmStateFilter) {
+      this.bgmStateFilter.frequency.setTargetAtTime(this.getTargetBgmCutoff(), this.ctx.currentTime, 0.16);
+    }
 
     if (this.delayWet && this.delayFeedback) {
       this.delayWet.gain.setTargetAtTime(
@@ -960,10 +988,11 @@ export class MusicEngine {
       this.triggerLead(midiToHz(leadMidi), theme.timbre, time, dur, leadVol);
     }
 
-    if (isSectionB && intensity !== 'chill') {
+    if ((isSectionB || this.hypeActive) && intensity !== 'chill') {
       const counterMidi = theme.counter[step];
       if (counterMidi !== null) {
-        this.triggerCounterArp(midiToHz(counterMidi), time, stepDur * 1.15, 0.085);
+        const arpMidi = this.hypeActive ? counterMidi + 12 : counterMidi;
+        this.triggerCounterArp(midiToHz(arpMidi), time, stepDur * 1.1, this.hypeActive ? 0.11 : 0.085);
       }
     }
 
@@ -982,8 +1011,8 @@ export class MusicEngine {
       if (theme.snareMask[barStep] || (isTurnaroundBar && (barStep === 14 || barStep === 15))) {
         this.triggerSnare(time, barStep >= 14 ? 0.11 : 0.14);
       }
-      if (theme.hatMask[barStep]) {
-        this.triggerHat(time, barStep % 2 === 0 ? 0.044 : 0.024);
+      if (theme.hatMask[barStep] || (this.hypeActive && barStep % 2 === 1)) {
+        this.triggerHat(time, barStep % 2 === 0 ? 0.046 : this.hypeActive ? 0.03 : 0.024);
       }
     }
 
