@@ -13,6 +13,8 @@ export interface AimFeedback {
 export interface InputCallbacks {
   canAim: () => boolean;
   isRunning?: () => boolean;
+  /** Guard against accidental quick-taps in direct mode post-FTUE. */
+  isTapFireGuarded?: () => boolean;
   getAimMode: () => 'slingshot' | 'direct';
   getLauncherPos: () => { x: number; y: number };
   clientToWorld: (clientX: number, clientY: number) => { x: number; y: number };
@@ -34,6 +36,8 @@ export class InputManager {
   private callbacks: InputCallbacks;
   private activePointerId: number | null = null;
   private dragStartCss = { x: 0, y: 0 };
+  private dragStartTimeMs = 0;
+  private recentPointerSamples: Array<{ x: number; y: number; t: number }> = [];
   private currentAngleRad: number = Math.PI / 2;
   private isDragging = false;
   private isCanceled = false;
@@ -127,6 +131,9 @@ export class InputManager {
 
     this.activePointerId = e.pointerId;
     this.dragStartCss = { x: e.clientX, y: e.clientY };
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    this.dragStartTimeMs = nowMs;
+    this.recentPointerSamples = [{ x: e.clientX, y: e.clientY, t: nowMs }];
     this.isDragging = true;
     this.isCanceled = true;
 
@@ -144,6 +151,11 @@ export class InputManager {
     if (this.locked) return;
     if (this.isDragging) {
       if (e.pointerId !== this.activePointerId) return;
+      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      this.recentPointerSamples.push({ x: e.clientX, y: e.clientY, t: nowMs });
+      while (this.recentPointerSamples.length > 16 || (this.recentPointerSamples.length > 2 && nowMs - this.recentPointerSamples[0].t > 80)) {
+        this.recentPointerSamples.shift();
+      }
       this.updateAimFromPointer(e.clientX, e.clientY);
       return;
     }
@@ -170,10 +182,63 @@ export class InputManager {
       return;
     }
 
-    const angle = this.currentAngleRad;
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const holdDurationMs = nowMs - this.dragStartTimeMs;
+    const distCss = Math.hypot(e.clientX - this.dragStartCss.x, e.clientY - this.dragStartCss.y);
+
+    // Post-FTUE accidental brush-tap guard in direct mode: quick motionless taps cancel instead of blind-firing
+    if (
+      this.callbacks.getAimMode() === 'direct' &&
+      this.callbacks.isTapFireGuarded?.() &&
+      distCss < 10 &&
+      holdDurationMs < 110
+    ) {
+      this.isCanceled = true;
+      this.callbacks.onAimUpdate(null, true, null);
+      return;
+    }
+
+    // Touch-lift anti-slip buffer: discard sudden final-35ms thumb peel jitter on release
+    let releaseAngle = this.currentAngleRad;
+    if (holdDurationMs >= 80 && this.recentPointerSamples.length >= 2) {
+      let stable: { x: number; y: number; t: number } | null = null;
+      for (let i = this.recentPointerSamples.length - 1; i >= 0; i--) {
+        const s = this.recentPointerSamples[i];
+        if (nowMs - s.t >= 35) {
+          stable = s;
+          break;
+        }
+      }
+      if (stable && nowMs - stable.t <= 75) {
+        const stableAngle = this.computeAngleAtCss(stable.x, stable.y, this.callbacks.getAimMode());
+        const slipDist = Math.hypot(e.clientX - stable.x, e.clientY - stable.y);
+        if (stableAngle !== null && (slipDist > 5 || Math.abs(stableAngle - releaseAngle) > 0.035)) {
+          releaseAngle = stableAngle;
+        }
+      }
+    }
+
     this.callbacks.onAimUpdate(null, false, null);
-    this.callbacks.onLaunch(angle);
+    this.callbacks.onLaunch(releaseAngle);
   };
+
+  private computeAngleAtCss(clientX: number, clientY: number, mode: 'slingshot' | 'direct'): number | null {
+    const minRad = degToRad(PHYSICS_CONFIG.MIN_AIM_DEG);
+    const maxRad = degToRad(PHYSICS_CONFIG.MAX_AIM_DEG);
+    if (mode === 'slingshot') {
+      const dxCss = clientX - this.dragStartCss.x;
+      const dyCss = clientY - this.dragStartCss.y;
+      const aimDx = -dxCss;
+      const aimDy = Math.max(24, 28 - dyCss);
+      return clamp(Math.atan2(aimDy, aimDx), minRad, maxRad);
+    }
+    const world = this.callbacks.clientToWorld(clientX, clientY);
+    const launcher = this.callbacks.getLauncherPos();
+    if (world.y < launcher.y - 12) return null;
+    const aimDx = world.x - launcher.x;
+    const aimDy = Math.max(20, world.y - launcher.y);
+    return clamp(Math.atan2(aimDy, aimDx), minRad, maxRad);
+  }
 
   private onPointerCancel = (e: PointerEvent): void => {
     if (!this.isDragging || e.pointerId !== this.activePointerId) return;

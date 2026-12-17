@@ -702,4 +702,34 @@ describe('Adaptive Music, Audio Mastering & Compliance', () => {
     perfSpy.mockRestore();
     expect(mockCtxInstance!.pannerCount).toBe(pannersAfterInit);
   });
+
+  it('filters MP3 BGM by state, scales throttles at hyper-speed, and plays coin arrival/summary ticks', () => {
+    const audio = new AudioEngine(false, false, false, 'high');
+    audio.unlock();
+    const music = audio.getMusicEngine();
+    const sm = new StateMachine();
+    sm.transition('AIMING');
+    music.setCustomTrackBuffer(mockCtxInstance!.createBuffer(1, 22050, 44100), 'quarry');
+    audio.updateMusicState(0, sm.state, false);
+    expect(music.getBgmStateFilterFreq()).toBe(2600);
+
+    sm.transition('RUNNING');
+    audio.updateMusicState(0, sm.state, false);
+    expect(music.getBgmStateFilterFreq()).toBe(18000);
+
+    let fakeNow = 50_000;
+    const perfSpy = vi.spyOn(performance, 'now').mockImplementation(() => fakeNow);
+    audio.setSpeedMultiplier(1);
+    expect(audio.playSoundThrottled('speed_test', 40)).toBe(true);
+    fakeNow += 22;
+    expect(audio.playSoundThrottled('speed_test', 40)).toBe(false);
+    audio.setSpeedMultiplier(4); // 40 / sqrt(4) = 20ms interval
+    expect(audio.playSoundThrottled('speed_test', 40)).toBe(true);
+
+    audio.playCoinCollectTick(200);
+    fakeNow += 60;
+    audio.playSummaryTick(0.5);
+    perfSpy.mockRestore();
+    expect(mockCtxInstance!.oscillatorCount).toBeGreaterThan(0);
+  });
 });

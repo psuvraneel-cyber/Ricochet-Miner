@@ -16,6 +16,7 @@ export class GameLoop {
   private accumulator = 0;
   private running = false;
   private pausedByVisibility = false;
+  private pausedByBackground = false;
   private speedMultiplier = 1;
   private callbacks: GameLoopCallbacks;
   private visibilityListener: (() => void) | null = null;
@@ -37,6 +38,15 @@ export class GameLoop {
     }
   }
 
+  setBackgroundPaused(paused: boolean): void {
+    if (this.pausedByBackground === paused) return;
+    this.pausedByBackground = paused;
+    this.accumulator = 0;
+    if (!paused) {
+      this.resetAccumulator();
+    }
+  }
+
   setSpeedMultiplier(mult: number): void {
     this.speedMultiplier = Math.max(1, Math.min(4, mult));
   }
@@ -52,7 +62,7 @@ export class GameLoop {
     const tick = (nowMs: number) => {
       if (!this.running) return;
 
-      if (this.pausedByVisibility) {
+      if (this.pausedByVisibility || this.pausedByBackground) {
         this.lastTimeMs = nowMs;
         this.accumulator = 0;
         this.rafId = requestAnimationFrame(tick);

@@ -4,9 +4,9 @@ import { TRANSLATIONS } from '../src/i18n/translations';
 import { createDefaultSave } from '../src/sdk/SaveManager';
 
 describe('v1.3 first minute', () => {
-  it('keeps the HUD focused for runs 1-2 and the retention strip off until run 3', () => {
+  it('keeps the HUD focused for runs 1-2 and enables the retention strip from run 2', () => {
     expect(FTUE_FOCUS_RUNS).toBe(2);
-    expect(RETENTION_STRIP_MIN_RUNS).toBe(3);
+    expect(RETENTION_STRIP_MIN_RUNS).toBe(2);
   });
 
   it('points a brand-new player at Drill Damage on the first summary only', () => {

@@ -184,3 +184,86 @@ describe('v1.2 — Treasure Goblin', () => {
     expect(preview.impactBlockId).not.toBe(goblin.id);
   });
 });
+
+describe('Phase 1 feel — hitPunch, bumperPulse, hit-stop cap & staggered TNT chain', () => {
+  it('decays hitPunch at 7.5/s and bumperPulse at 6.5/s in PhysicsEngine.step', () => {
+    const engine = new PhysicsEngine();
+    const gen = new ShaftGenerator({ baseRowOffset: 0, luckLevel: 1, bossGateHpByBiome: {}, unlockedBiomeIndex: 0, seed: 7 });
+    const block: BlockEntity = {
+      ...gen.createGoblin(4, 5, 4, 5, 99, 0, 0),
+      kind: 'strata',
+      hitPunch: 1,
+      bumperPulse: 1,
+      hp: 100,
+      maxHp: 100,
+    };
+    for (let i = 0; i < 6; i++) engine.step(DT, [], [block], 1, 1, 0); // 6 / 120 = 0.05s
+    expect(block.hitPunch).toBeCloseTo(1 - 0.05 * 7.5, 4);
+    expect(block.bumperPulse).toBeCloseTo(1 - 0.05 * 6.5, 4);
+  });
+
+  it('preserves 0.08s Bank Shot hit-stop up to 0.085s clamp', () => {
+    const j = new JuiceSystem();
+    j.triggerHitStop(0.08);
+    expect(j.consumeHitStop(0.06)).toBe(true);
+    expect(j.consumeHitStop(0.015)).toBe(true);
+    expect(j.consumeHitStop(0.01)).toBe(true); // consumes final 0.005s
+    expect(j.consumeHitStop(0.01)).toBe(false);
+    j.triggerHitStop(0.2);
+    // Clamped at 0.085s
+    expect(j.consumeHitStop(0.084)).toBe(true);
+    expect(j.consumeHitStop(0.01)).toBe(true); // consumes final 0.001s
+    expect(j.consumeHitStop(0.01)).toBe(false);
+  });
+
+  it('staggers indirect TNT chain detonations with a ~65ms fuse instead of same-frame explosion', () => {
+    const engine = new PhysicsEngine();
+    const events: Array<{ t: number; cx: number }> = [];
+    let simTime = 0;
+    engine.setEvents({
+      onTntExplode: (cx) => events.push({ t: simTime, cx }),
+    });
+    const mkTnt = (id: number, col: number, row: number): BlockEntity => ({
+      id,
+      kind: 'tnt',
+      col,
+      row,
+      colSpan: 1,
+      x: col * PHYSICS_CONFIG.TILE_SIZE + 2,
+      y: row * PHYSICS_CONFIG.TILE_SIZE + 2,
+      width: PHYSICS_CONFIG.TILE_SIZE - 4,
+      height: PHYSICS_CONFIG.TILE_SIZE - 4,
+      radius: 0,
+      hp: 5,
+      maxHp: 5,
+      depthMeters: 10,
+      biomeIndex: 0,
+      hitFlashTimer: 0,
+      alive: true,
+    });
+    const tnt1 = mkTnt(100, 4, 5);
+    const tnt2 = mkTnt(101, 5, 5);
+    const orb = engine.createOrb(tnt1.x + 28, tnt1.y - 22, Math.PI / 2, 14, 8, 50);
+    orb.vx = 0;
+    orb.vy = 600;
+    // Step until tnt1 explodes directly
+    while (events.length === 0 && simTime < 0.2) {
+      simTime += DT;
+      engine.step(DT, [orb], [tnt1, tnt2], 1, 1, 0);
+    }
+    expect(events.length).toBe(1);
+    expect(tnt1.alive).toBe(false);
+    // tnt2 is fusing (alive during 65ms fuse)
+    expect(tnt2.alive).toBe(true);
+    expect(tnt2.tntFuseTimer).toBeGreaterThan(0);
+
+    const t1 = events[0].t;
+    for (let i = 0; i < 20 && events.length < 2; i++) {
+      simTime += DT;
+      engine.step(DT, [orb], [tnt1, tnt2], 1, 1, 0);
+    }
+    expect(events.length).toBe(2);
+    expect(tnt2.alive).toBe(false);
+    expect(events[1].t - t1).toBeGreaterThanOrEqual(0.055);
+  });
+});

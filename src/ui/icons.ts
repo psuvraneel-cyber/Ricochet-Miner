@@ -30,7 +30,8 @@ export type IconName =
   | 'restart'
   | 'gear'
   | 'home'
-  | 'bossCore';
+  | 'bossCore'
+  | 'trophy';
 
 const SVG_MAP: Record<IconName, string> = {
   coin: `<img src="${iconCoinHeroUrl}" width="18" height="18" style="width:18px;height:18px;object-fit:contain;display:block;" alt="" />`,
@@ -62,6 +63,7 @@ const SVG_MAP: Record<IconName, string> = {
   gear: `<svg viewBox="0 0 24 24" width="18" height="18" fill="none"><circle cx="12" cy="12" r="3.5" fill="#fbbf24" stroke="#1a1310" stroke-width="2"/><path d="M12 2v3m0 14v3M4.9 4.9l2.1 2.1m10 10l2.1 2.1M2 12h3m14 0h3M4.9 19.1l2.1-2.1m10-10l2.1-2.1" stroke="#cbd5e1" stroke-width="2.6" stroke-linecap="round"/></svg>`,
   home: `<svg viewBox="0 0 24 24" width="18" height="18" fill="none"><path d="M3 11l9-7 9 7v9a1.5 1.5 0 01-1.5 1.5H4.5A1.5 1.5 0 013 20v-9z" fill="#fbbf24" stroke="#1a1310" stroke-width="2" stroke-linejoin="round"/><rect x="9.5" y="13" width="5" height="8" fill="#4b382a" stroke="#1a1310" stroke-width="1.6"/></svg>`,
   bossCore: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none"><circle cx="12" cy="12" r="9" fill="#be123c" stroke="#1a1310" stroke-width="2"/><circle cx="12" cy="12" r="4.5" fill="#fde047"/></svg>`,
+  trophy: `<svg viewBox="0 0 24 24" width="18" height="18" fill="none"><path d="M7 4h10v5a5 5 0 01-10 0V4z" fill="#fbbf24" stroke="#1a1310" stroke-width="2" stroke-linejoin="round"/><path d="M7 5H4.5A1.5 1.5 0 003 6.5V8a3 3 0 003 3h1.2M17 5h2.5A1.5 1.5 0 0121 6.5V8a3 3 0 01-3 3h-1.2M12 14v4m-3.5 2h7" stroke="#f59e0b" stroke-width="2" stroke-linecap="round"/></svg>`,
 };
 
 export function svgIcon(name: IconName): string {

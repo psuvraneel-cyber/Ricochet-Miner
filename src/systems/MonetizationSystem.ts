@@ -1,4 +1,9 @@
-import { AD_CONFIG, type RewardedPlacementId } from '../config/adConfig';
+import {
+  AD_CONFIG,
+  getMidgameCooldownS,
+  getMidgameGracePeriodS,
+  type RewardedPlacementId,
+} from '../config/adConfig';
 import { PlatformSDK, type AdResult } from '../sdk/PlatformSDK';
 import type { SaveData } from '../sdk/SaveManager';
 
@@ -8,6 +13,12 @@ export class MonetizationSystem {
   private lastDoubleRunAt = -99;
   private lastFreeUpgradeAt = -99;
   private lastOverdriveAt = -99;
+  private lastFreeShardsAt = -99;
+  private readonly platform?: string;
+
+  constructor(platform?: string) {
+    this.platform = platform;
+  }
 
   getSessionElapsedS(): number {
     return this.sessionElapsedS;
@@ -18,8 +29,8 @@ export class MonetizationSystem {
   }
 
   canShowMidgameAd(): boolean {
-    if (this.sessionElapsedS < AD_CONFIG.MIDGAME_GRACE_PERIOD_S) return false;
-    return this.sessionElapsedS - this.lastMidgameAdTimeS >= AD_CONFIG.MIDGAME_COOLDOWN_S;
+    if (this.sessionElapsedS < getMidgameGracePeriodS(this.platform)) return false;
+    return this.sessionElapsedS - this.lastMidgameAdTimeS >= getMidgameCooldownS(this.platform);
   }
 
   resetMidgameCooldown(): void {
@@ -37,10 +48,26 @@ export class MonetizationSystem {
   async showRewarded(placementId: RewardedPlacementId): Promise<AdResult> {
     const res = await PlatformSDK.showRewardedAd(placementId);
     if (res.rewarded) {
-      // Rewarded Ad Relief Rule: reset midgame cooldown back to 150s
+      // Rewarded Ad Relief Rule: reset midgame cooldown cleanly
       this.resetMidgameCooldown();
     }
     return res;
+  }
+
+  async showRewardedInterstitial(placementId: RewardedPlacementId): Promise<AdResult> {
+    const res = await PlatformSDK.showRewardedInterstitialAd(placementId);
+    if (res.rewarded) {
+      this.resetMidgameCooldown();
+    }
+    return res;
+  }
+
+  canOfferFreeShards(runNumber: number): boolean {
+    return runNumber >= 1 && runNumber - this.lastFreeShardsAt >= AD_CONFIG.RV_FREE_SHARDS_COOLDOWN_RUNS;
+  }
+
+  markFreeShardsOffered(runNumber: number): void {
+    this.lastFreeShardsAt = runNumber;
   }
 
   canOfferDoubleRun(save: SaveData, runCoins: number): boolean {

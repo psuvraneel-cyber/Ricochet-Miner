@@ -22,20 +22,32 @@ const FEAT_BADGE_MAP: Record<string, string> = {
 
 export class AchievementsModal {
   private backdrop: HTMLElement;
+  private lastClose: (() => void) | null = null;
 
   constructor(root: HTMLElement) {
     this.backdrop = document.createElement('div');
     this.backdrop.className = 'rm-modal-backdrop';
     this.backdrop.style.display = 'none';
+    this.backdrop.setAttribute('role', 'dialog');
+    this.backdrop.setAttribute('aria-modal', 'true');
+    this.backdrop.addEventListener('click', (e) => {
+      if (e.target === this.backdrop) {
+        this.hide();
+        this.lastClose?.();
+      }
+    });
     root.appendChild(this.backdrop);
   }
 
   open(save: SaveData, onClaimFeat: (featId: string) => void, onClose: () => void): void {
+    this.lastClose = onClose;
     this.render(save, onClaimFeat, onClose);
     this.backdrop.style.display = 'flex';
   }
 
   render(save: SaveData, onClaimFeat: (featId: string) => void, onClose: () => void): void {
+    this.lastClose = onClose;
+    const prevScroll = this.backdrop.querySelector('.rm-scroll-area')?.scrollTop ?? 0;
     const tier = save.ascensionTier;
     const hpMult = getAscensionHpMultiplier(tier);
     const coinMult = getAscensionCoinMultiplier(tier);
@@ -126,7 +138,7 @@ export class AchievementsModal {
             <div>
               <div style="font-weight:900;font-size:13px;color:#fde047;">${tierBanner}</div>
               <div style="font-size:11px;color:#e2e8f0;font-weight:800;">
-                ${hpMult}x HP • ${coinMult.toFixed(2).replace(/\.00$/, '')}x ${i18n.t('coins')} • +${capBonus} Cap • +${dmgPct}% DMG
+                ${hpMult}x HP • ${coinMult.toFixed(2).replace(/\.00$/, '')}x ${i18n.t('coins')} • +${capBonus} ${i18n.t('cap_label')} • +${dmgPct}% ${i18n.t('dmg_label')}
               </div>
             </div>
           </div>
@@ -157,6 +169,8 @@ export class AchievementsModal {
         this.render(save, onClaimFeat, onClose);
       });
     });
+    const scrollEl = this.backdrop.querySelector('.rm-scroll-area');
+    if (scrollEl && prevScroll > 0) scrollEl.scrollTop = prevScroll;
   }
 
   hide(): void {

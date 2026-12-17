@@ -59,6 +59,8 @@ export class JuiceSystem {
   private crystalBolts: CrystalBolt[] = [];
   private boltCursor = 0;
   private shakeOffset = { x: 0, y: 0 };
+  private screenShakeEnabled = true;
+  private reducedMotionEnabled = false;
 
   constructor() {
     for (let i = 0; i < SHOCKWAVE_POOL_SIZE; i++) {
@@ -107,21 +109,37 @@ export class JuiceSystem {
     }
   }
 
+  setMotionPrefs(screenShake: boolean, reducedMotion: boolean): void {
+    this.screenShakeEnabled = screenShake;
+    this.reducedMotionEnabled = reducedMotion;
+    if (!screenShake || reducedMotion) {
+      this.shakeMagnitude = 0;
+      this.shakeX = 0;
+      this.shakeY = 0;
+      if (reducedMotion) this.zoomPulse = 0;
+    }
+  }
+
   triggerHitStop(seconds: number): void {
-    this.hitStopTimer = Math.max(this.hitStopTimer, Math.min(0.055, seconds));
+    this.hitStopTimer = Math.max(this.hitStopTimer, Math.min(0.085, seconds));
   }
 
   triggerShake(magnitudePx: number): void {
+    if (!this.screenShakeEnabled || this.reducedMotionEnabled) return;
     this.shakeMagnitude = Math.min(9, Math.max(this.shakeMagnitude, magnitudePx));
   }
 
   triggerVignette(alpha: number = 0.35): void {
-    this.vignetteAlpha = Math.max(this.vignetteAlpha, Math.min(0.6, alpha));
-    this.zoomPulse = Math.max(this.zoomPulse, Math.min(0.018, alpha * 0.04));
+    const capAlpha = this.reducedMotionEnabled ? Math.min(0.28, alpha * 0.55) : alpha;
+    this.vignetteAlpha = Math.max(this.vignetteAlpha, Math.min(0.6, capAlpha));
+    if (!this.reducedMotionEnabled && this.screenShakeEnabled) {
+      this.zoomPulse = Math.max(this.zoomPulse, Math.min(0.018, alpha * 0.04));
+    }
   }
 
   /** Cinematic camera punch-in (bigger than the vignette's micro zoom), decays over ~1s. */
   triggerZoomPunch(amount: number): void {
+    if (this.reducedMotionEnabled || !this.screenShakeEnabled) return;
     this.zoomPulse = Math.max(this.zoomPulse, Math.min(0.12, amount));
   }
 

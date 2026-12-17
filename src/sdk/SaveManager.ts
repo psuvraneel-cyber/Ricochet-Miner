@@ -74,7 +74,11 @@ export interface SaveData {
     aimMode: 'slingshot' | 'direct';
     aimModeUserSet?: boolean;
     localeOverride?: string;
+    screenShake?: boolean;
+    reducedMotion?: boolean;
+    haptics?: boolean;
   };
+  adsRemoved?: boolean;
   ftueDone: boolean;
   /** Successful Mag-Pulse activations ever; drives the "TAP TO SLAM!" coach prompt. */
   magPulseUses: number;
@@ -148,7 +152,11 @@ export function createDefaultSave(nowMs: number = Date.now()): SaveData {
       musicVolume: 'high',
       aimMode: 'direct',
       aimModeUserSet: false,
+      screenShake: true,
+      reducedMotion: false,
+      haptics: true,
     },
+    adsRemoved: false,
     ftueDone: false,
     magPulseUses: 0,
     droneAnnounced: false,
@@ -231,16 +239,25 @@ export function parseAndMigrateSave(raw: string | null, nowMs: number = Date.now
 
 export function resolveSaveConflict(localSave: SaveData, cloudSave: SaveData | null): SaveData {
   if (!cloudSave) return localSave;
-  if (cloudSave.totalCoinsEarned > localSave.totalCoinsEarned) return cloudSave;
-  if (localSave.totalCoinsEarned > cloudSave.totalCoinsEarned) return localSave;
-  // Same earnings: prefer real progression before falling back to recency
-  if (cloudSave.unlockedBiomeIndex !== localSave.unlockedBiomeIndex) {
-    return cloudSave.unlockedBiomeIndex > localSave.unlockedBiomeIndex ? cloudSave : localSave;
+  let winner: SaveData;
+  if (cloudSave.totalCoinsEarned > localSave.totalCoinsEarned) {
+    winner = cloudSave;
+  } else if (localSave.totalCoinsEarned > cloudSave.totalCoinsEarned) {
+    winner = localSave;
+  } else if (cloudSave.unlockedBiomeIndex !== localSave.unlockedBiomeIndex) {
+    winner = cloudSave.unlockedBiomeIndex > localSave.unlockedBiomeIndex ? cloudSave : localSave;
+  } else if (cloudSave.maxDepthMeters !== localSave.maxDepthMeters) {
+    winner = cloudSave.maxDepthMeters > localSave.maxDepthMeters ? cloudSave : localSave;
+  } else {
+    winner = cloudSave.saveTimestamp > localSave.saveTimestamp ? cloudSave : localSave;
   }
-  if (cloudSave.maxDepthMeters !== localSave.maxDepthMeters) {
-    return cloudSave.maxDepthMeters > localSave.maxDepthMeters ? cloudSave : localSave;
+
+  // Non-consumable purchases and unlocked entitlements union safely across devices
+  const mergedAdsRemoved = Boolean(localSave.adsRemoved || cloudSave.adsRemoved);
+  if (mergedAdsRemoved !== Boolean(winner.adsRemoved)) {
+    return { ...winner, adsRemoved: mergedAdsRemoved };
   }
-  return cloudSave.saveTimestamp > localSave.saveTimestamp ? cloudSave : localSave;
+  return winner;
 }
 
 /**

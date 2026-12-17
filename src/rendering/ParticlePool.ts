@@ -27,6 +27,7 @@ const POOL_CAPACITY = 720;
 export class ParticlePool {
   private pool: Particle[] = [];
   private cursor = 0;
+  private densityScale = 1;
 
   constructor() {
     for (let i = 0; i < POOL_CAPACITY; i++) {
@@ -52,6 +53,11 @@ export class ParticlePool {
     }
   }
 
+  /** Scales particle burst emission density (e.g. 1.0 @>=1.5x, 0.65 @1.25x, 0.45 @1.0x). */
+  setDensity(scale: number): void {
+    this.densityScale = Math.max(0.35, Math.min(1, scale));
+  }
+
   emitBurst(
     x: number,
     y: number,
@@ -65,11 +71,12 @@ export class ParticlePool {
     additive: boolean = false,
     spriteKey?: string
   ): void {
-    for (let i = 0; i < count; i++) {
+    const scaledCount = count <= 1 ? count : Math.max(1, Math.round(count * this.densityScale));
+    for (let i = 0; i < scaledCount; i++) {
       const p = this.pool[this.cursor];
       this.cursor = (this.cursor + 1) % POOL_CAPACITY;
 
-      const angle = (Math.PI * 2 * i) / Math.max(1, count) + (Math.random() - 0.5) * 0.6;
+      const angle = (Math.PI * 2 * i) / Math.max(1, scaledCount) + (Math.random() - 0.5) * 0.6;
       const speed = speedMin + Math.random() * (speedMax - speedMin);
       p.active = true;
       p.kind = kind;
@@ -110,11 +117,12 @@ export class ParticlePool {
     kind: ParticleKind = 'spark',
     additive: boolean = true
   ): void {
-    for (let i = 0; i < count; i++) {
+    const scaledCount = count <= 1 ? count : Math.max(1, Math.round(count * this.densityScale));
+    for (let i = 0; i < scaledCount; i++) {
       const p = this.pool[this.cursor];
       this.cursor = (this.cursor + 1) % POOL_CAPACITY;
 
-      const t = count > 1 ? i / (count - 1) - 0.5 : 0;
+      const t = scaledCount > 1 ? i / (scaledCount - 1) - 0.5 : 0;
       const angle = angleRad + t * spreadRad + (Math.random() - 0.5) * 0.2;
       const speed = speedMin + Math.random() * (speedMax - speedMin);
       p.active = true;
@@ -270,7 +278,6 @@ export class ParticlePool {
         const chunkImg = p.spriteKey
           ? sharedSpriteAtlas.getChunkSprite(p.spriteKey as ChunkSpriteKey)
           : null;
-        ctx.save();
         ctx.translate(p.x, p.y);
         ctx.rotate(p.rotation);
         if (chunkImg) {
@@ -289,7 +296,8 @@ export class ParticlePool {
           ctx.lineWidth = 1;
           ctx.stroke();
         }
-        ctx.restore();
+        ctx.rotate(-p.rotation);
+        ctx.translate(-p.x, -p.y);
       }
     }
 
@@ -306,12 +314,12 @@ export class ParticlePool {
             ? 0.55 + progress * 0.85
             : 0.75 + progress * 0.45;
           const drawSize = p.size * expand;
-          ctx.save();
           ctx.globalAlpha = Math.min(1, p.alpha * 1.1);
           ctx.translate(p.x, p.y);
           ctx.rotate(p.rotation);
           ctx.drawImage(vfxImg, -drawSize * 0.5, -drawSize * 0.5, drawSize, drawSize);
-          ctx.restore();
+          ctx.rotate(-p.rotation);
+          ctx.translate(-p.x, -p.y);
           continue;
         }
       }

@@ -176,6 +176,11 @@ async function openGamePage(page, url) {
   await page.goto(url, { waitUntil: 'networkidle' });
   await page.addStyleTag({ content: 'html, body, canvas, * { cursor: none !important; }' });
   await page.waitForSelector('#game-canvas', { state: 'visible', timeout: 10000 });
+  const playBtn = page.locator('[data-title="play"]');
+  if (await playBtn.isVisible().catch(() => false)) {
+    await playBtn.click({ force: true });
+    await page.waitForTimeout(300);
+  }
   await page.waitForSelector('[data-hud="shop"]', { state: 'visible', timeout: 10000 });
 }
 

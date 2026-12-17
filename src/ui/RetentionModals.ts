@@ -10,15 +10,26 @@ import { UI_ICONS } from './uiAssets';
 
 export class RetentionModals {
   private backdrop: HTMLElement;
+  private dismissibleClose: (() => void) | null = null;
 
   constructor(root: HTMLElement) {
     this.backdrop = document.createElement('div');
     this.backdrop.className = 'rm-modal-backdrop';
     this.backdrop.style.display = 'none';
+    this.backdrop.setAttribute('role', 'dialog');
+    this.backdrop.setAttribute('aria-modal', 'true');
+    this.backdrop.addEventListener('click', (e) => {
+      if (e.target === this.backdrop && this.dismissibleClose) {
+        const fn = this.dismissibleClose;
+        this.hide();
+        fn();
+      }
+    });
     root.appendChild(this.backdrop);
   }
 
   showOfflineModal(amount: number, onCollect: (doubled: boolean) => void): void {
+    this.dismissibleClose = null;
     const doubleBtn = AdButton.renderMarkup({
       labelHtml: i18n.t('collect_2x'),
       attrs: 'data-act="collect2x"',
@@ -56,13 +67,14 @@ export class RetentionModals {
   }
 
   showDailyLogin(save: SaveData, onClaim: () => void, onClose: () => void): void {
+    this.dismissibleClose = onClose;
     const rows = RETENTION_CONFIG.LOGIN_REWARDS.map((r) => {
       const isCurrent = r.day === save.loginStreak.day;
       const isPast = r.day < save.loginStreak.day || (isCurrent && save.loginStreak.claimedToday);
       return `
         <div class="rm-upgrade-plaque" style="justify-content:space-between;border-color:${isCurrent ? '#fbbf24' : '#120c08'};">
-          <span style="font-weight:900;font-size:13px;">Day ${r.day}: ${i18n.t(r.labelKey as TranslationKey)}</span>
-          <span style="font-size:12px;color:${isPast ? '#4ade80' : '#fbbf24'};">${isPast ? svgIcon('check') : isCurrent ? 'READY' : svgIcon('lock')}</span>
+          <span style="font-weight:900;font-size:13px;">${i18n.t('day_n').replace('{n}', String(r.day))}: ${i18n.t(r.labelKey as TranslationKey)}</span>
+          <span style="font-size:12px;color:${isPast ? '#4ade80' : '#fbbf24'};">${isPast ? svgIcon('check') : isCurrent ? i18n.t('ready_short') : svgIcon('lock')}</span>
         </div>
       `;
     }).join('');
@@ -101,6 +113,8 @@ export class RetentionModals {
     onClaimMega: () => void,
     onClose: () => void
   ): void {
+    this.dismissibleClose = onClose;
+    const prevScroll = this.backdrop.querySelector('.rm-scroll-area')?.scrollTop ?? 0;
     const items = save.dailyQuests.quests
       .map((q) => {
         const spec = RETENTION_CONFIG.DAILY_QUEST_POOL.find((p) => p.id === q.id);
@@ -152,12 +166,19 @@ export class RetentionModals {
     this.backdrop.querySelectorAll('[data-qclaim]').forEach((el) => {
       el.addEventListener('click', () => {
         onClaimQuest((el as HTMLElement).dataset.qclaim!);
+        this.showDailyQuests(save, retention, onClaimQuest, onClaimMega, onClose);
       });
     });
-    this.backdrop.querySelector('[data-act="mega"]')?.addEventListener('click', onClaimMega);
+    this.backdrop.querySelector('[data-act="mega"]')?.addEventListener('click', () => {
+      onClaimMega();
+      this.showDailyQuests(save, retention, onClaimQuest, onClaimMega, onClose);
+    });
+    const scrollEl = this.backdrop.querySelector('.rm-scroll-area');
+    if (scrollEl && prevScroll > 0) scrollEl.scrollTop = prevScroll;
   }
 
   showElevator(save: SaveData, onSelectBiome: (idx: number) => void, onClose: () => void): void {
+    this.dismissibleClose = onClose;
     const items = BIOMES.map((b) => {
       const unlocked = b.index <= save.unlockedBiomeIndex;
       const selected = b.index === save.selectedBiomeIndex;
@@ -209,6 +230,7 @@ export class RetentionModals {
   }
 
   showPauseModal(onResume: () => void, onRestart: () => void, onSettings: () => void, onHome: () => void): void {
+    this.dismissibleClose = onResume;
     this.backdrop.innerHTML = `
       <div class="arcade-modal-shell">
         <div style="display:flex;justify-content:center;">
@@ -247,8 +269,10 @@ export class RetentionModals {
     biomeName: string,
     coinMultiplier: number,
     unlockedSkinNames: string[],
-    onContinue: () => void
+    onContinue: () => void,
+    bonusAd?: { bonusCoins: number; onClaim: () => Promise<boolean> }
   ): void {
+    this.dismissibleClose = null;
     const skinHtml =
       unlockedSkinNames.length > 0
         ? `<div class="rm-stat-plaque" style="border-color:#4ade80;padding:8px;">
@@ -256,25 +280,49 @@ export class RetentionModals {
             <div style="font-size:15px;font-weight:900;color:#fffbeb;">${unlockedSkinNames.join(', ')}</div>
           </div>`
         : '';
+    const bonusAdBtn = bonusAd
+      ? AdButton.renderMarkup({
+          labelHtml: i18n.t('biome_bonus_ad').replace('{coins}', formatCompact(bonusAd.bonusCoins)),
+          attrs: 'data-act="biome-bonus"',
+          className: 'rm-btn rm-btn-gold',
+          style: 'min-height:44px;font-size:13px;flex-shrink:0;',
+          fallbackMode: 'hide',
+        })
+      : '';
 
     this.backdrop.innerHTML = `
       <div class="arcade-modal-shell" style="border-color:#fbbf24;">
-        <img src="${UI_ICONS.trophy}" class="rm-crown-icon" style="width:68px;height:68px;" alt="" />
-        <div style="display:flex;flex-direction:column;align-items:center;gap:4px;">
-          <div class="rm-new-best">${i18n.t('biome_unlocked_desc').toUpperCase()}</div>
-          <div class="rm-header-plaque" style="color:#fde047;">${i18n.t('biome_unlocked_title')}</div>
+        <img src="${UI_ICONS.trophy}" class="rm-crown-icon" style="width:60px;height:60px;" alt="" />
+        <div class="rm-scroll-area" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;flex-direction:column;align-items:center;gap:4px;">
+            <div class="rm-new-best">${i18n.t('biome_unlocked_desc').toUpperCase()}</div>
+            <div class="rm-header-plaque" style="color:#fde047;">${i18n.t('biome_unlocked_title')}</div>
+          </div>
+          <div class="rm-stat-plaque" style="border-color:#fbbf24;">
+            <div style="font-size:22px;font-weight:900;color:#38bdf8;text-shadow:0 2px 0 #120c08;">${biomeName}</div>
+            <div style="font-size:14px;font-weight:900;color:#fbbf24;">${coinMultiplier}x ${i18n.t('coin_mult_badge')}</div>
+          </div>
+          ${skinHtml}
         </div>
-        <div class="rm-stat-plaque" style="border-color:#fbbf24;">
-          <div style="font-size:22px;font-weight:900;color:#38bdf8;text-shadow:0 2px 0 #120c08;">${biomeName}</div>
-          <div style="font-size:14px;font-weight:900;color:#fbbf24;">${coinMultiplier}x ${i18n.t('coin_mult_badge')}</div>
-        </div>
-        ${skinHtml}
-        <button class="rm-btn rm-btn-green" style="min-height:50px;font-size:16px;" data-act="biome-go">
+        ${bonusAdBtn}
+        <button class="rm-btn rm-btn-green" style="min-height:50px;font-size:16px;flex-shrink:0;" data-act="biome-go">
           ${svgIcon('elevatorCar')} ${i18n.t('descend_now')}
         </button>
       </div>
     `;
     this.backdrop.style.display = 'flex';
+    const bonusBtn = this.backdrop.querySelector<HTMLButtonElement>('[data-act="biome-bonus"]');
+    bonusBtn?.addEventListener('click', async () => {
+      if (!bonusAd || bonusBtn.disabled) return;
+      bonusBtn.disabled = true;
+      const ok = await bonusAd.onClaim();
+      if (ok) {
+        bonusBtn.innerHTML = `${svgIcon('check')} ${i18n.t('biome_bonus_claimed')}`;
+        bonusBtn.className = 'rm-btn unaffordable';
+      } else {
+        bonusBtn.disabled = false;
+      }
+    });
     this.backdrop.querySelector('[data-act="biome-go"]')?.addEventListener('click', () => {
       this.hide();
       onContinue();
@@ -292,6 +340,7 @@ export class RetentionModals {
   }
 
   hide(): void {
+    this.dismissibleClose = null;
     this.backdrop.style.display = 'none';
   }
 }

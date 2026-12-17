@@ -27,13 +27,17 @@ import iconSkillOverclockUrl from '../assets/icon_skill_overclock.webp';
 import iconSuperOrbTokenUrl from '../assets/icon_super_orb_token.webp';
 import iconTrophyUrl from '../assets/icon_trophy.webp';
 import uiConsoleDockUrl from '../assets/ui_console_dock.webp';
+import uiHomepageBgUrl from '../assets/ui_homepage_bg.webp';
 import uiModalFrameUrl from '../assets/ui_modal_frame.webp';
+import uiSettingsFrameUrl from '../assets/ui_settings_frame.webp';
 import uiStatPlaqueUrl from '../assets/ui_stat_plaque.webp';
 import uiSunburstCrestUrl from '../assets/ui_sunburst_crest.webp';
 import uiTitleRibbonUrl from '../assets/ui_title_ribbon.webp';
 import type { UpgradeId } from '../config/gameConfig';
 
 export const UI_MODAL_FRAME_URL = uiModalFrameUrl;
+export const UI_HOMEPAGE_BG_URL = uiHomepageBgUrl;
+export const UI_SETTINGS_FRAME_URL = uiSettingsFrameUrl;
 
 export const UI_ICONS = {
   drillDamage: iconDrillDamageUrl,

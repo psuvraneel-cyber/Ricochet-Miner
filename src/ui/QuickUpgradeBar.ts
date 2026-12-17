@@ -51,6 +51,9 @@ export class QuickUpgradeBar {
 
     const col = document.createElement('span');
     col.className = 'rm-quick-col';
+    const tag = document.createElement('span');
+    tag.className = 'rm-quick-tag';
+    tag.textContent = chip.statTag;
     const delta = document.createElement('span');
     delta.className = 'rm-quick-delta';
     delta.textContent = chip.delta;
@@ -61,7 +64,7 @@ export class QuickUpgradeBar {
     coin.alt = '';
     coin.className = 'rm-quick-coin';
     cost.append(coin, document.createTextNode(formatCompact(chip.cost)));
-    col.append(delta, cost);
+    col.append(tag, delta, cost);
 
     btn.append(icon, col);
     if (chip.hotkey) {

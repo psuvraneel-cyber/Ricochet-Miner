@@ -33,6 +33,8 @@ export interface Orb {
   ringsPassed?: number[];
   /** Number of bumper hits in this flight (triggers Bumper Nova every 3rd hit). */
   bumperHitsInFlight?: number;
+  /** Remaining duration (s) of Mag-Pulse Slamsurge speed & +25% impact bonus. */
+  slamSurgeTimer?: number;
   isClone: boolean;
   isOverdrive: boolean;
   trail: Array<{ x: number; y: number }>;
@@ -59,9 +61,13 @@ export interface BlockEntity {
   hitFlashTimer: number;
   /** 0..1 visual impact recoil intensity (decays quickly). */
   hitPunch?: number;
+  /** 0..1 bumper spring bounce pulse (decays smoothly). */
+  bumperPulse?: number;
   /** Normalized impact push direction for block squash/recoil animation. */
   hitDirX?: number;
   hitDirY?: number;
+  /** Remaining fuse countdown (s) before an indirect chain-detonated TNT explodes. */
+  tntFuseTimer?: number;
   /** Visual glow timer for Power Rings after an orb threads through. */
   ringPulseTimer?: number;
   burnTimer?: number;

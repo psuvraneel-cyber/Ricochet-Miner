@@ -121,13 +121,13 @@ export class ShaftGenerator {
     const isFirstRunFtueChunk = ftue && chunkIndex === 0 && this.options.baseRowOffset === 0;
     const firstPlayableRow = chunkIndex === 0 ? (isFirstRunFtueChunk ? 4 : 3) : startRow;
 
-    // Optional curated micro-setpiece in chunks >= 1 (post-FTUE, avoiding boss/vault rows)
+    // Curated micro-setpieces in chunks >= 1 (also enabled for Run 2/3 onboarding pockets)
     const setpieceRows = new Set<number>();
     if (
       chunkIndex >= 1 &&
-      stage === undefined &&
+      (stage === undefined || stage >= 1) &&
       this.options.enableSetpieces !== false &&
-      this.rng.next() < 0.62
+      this.rng.next() < (stage === undefined ? 0.62 : 0.72)
     ) {
       const candidateStart = startRow + 3;
       if (
@@ -138,7 +138,7 @@ export class ShaftGenerator {
       ) {
         const gRow = this.options.baseRowOffset + candidateStart;
         const setBiome = this.getBiomeForRow(gRow);
-        this.spawnCuratedSetpiece(candidateStart, setBiome.index, entities);
+        this.spawnCuratedSetpiece(candidateStart, setBiome.index, entities, stage);
         setpieceRows.add(candidateStart);
         setpieceRows.add(candidateStart + 1);
         setpieceRows.add(candidateStart + 2);
@@ -268,8 +268,8 @@ export class ShaftGenerator {
         }
 
         if (stage !== undefined) {
-          if (kind === 'bumper' && stage < 2) kind = 'strata';
-          if (kind === 'granite' && stage < 4) kind = 'strata';
+          if (kind === 'bumper' && stage < 1) kind = 'strata';
+          if (kind === 'granite' && stage < 3) kind = 'strata';
         }
         entities.push(this.createBlock(kind, col, row, depthMeters, biome.index));
       }
@@ -280,14 +280,26 @@ export class ShaftGenerator {
    * Handcrafted 3-row pinball/mining encounters that break up random noise with readable,
    * bank-shot-rewarding puzzles (Gold Seams, Powder Keg Pockets, Pinball Funnels, Prism Chambers).
    */
-  private spawnCuratedSetpiece(startRow: number, biomeIndex: number, entities: BlockEntity[]): void {
-    const maxKind = biomeIndex >= 2 ? 5 : biomeIndex >= 1 ? 4 : 3;
-    const choice = this.rng.int(0, maxKind - 1);
+  private spawnCuratedSetpiece(
+    startRow: number,
+    biomeIndex: number,
+    entities: BlockEntity[],
+    introStage?: number
+  ): void {
+    const maxKind = introStage !== undefined ? (introStage >= 2 ? 3 : 2) : biomeIndex >= 2 ? 5 : biomeIndex >= 1 ? 4 : 3;
+    const rawChoice = this.rng.int(0, maxKind - 1);
+    // Keep stage 1 focused on Powder Keg Pocket (0) or Diagonal Gold Seam (2)
+    const choice = introStage === 1 && rawChoice === 1 ? 2 : rawChoice;
     const center = this.rng.int(3, 5);
     const depthAt = (r: number) => (this.options.baseRowOffset + r) * PHYSICS_CONFIG.METERS_PER_ROW;
     const put = (kind: EntityKind, col: number, row: number) => {
       if (col < 0 || col >= PHYSICS_CONFIG.GRID_COLS) return;
-      entities.push(this.createBlock(kind, col, row, depthAt(row), biomeIndex));
+      let resolvedKind: EntityKind = kind;
+      if (introStage !== undefined) {
+        if (resolvedKind === 'power_ring') return;
+        if (resolvedKind === 'geode') resolvedKind = 'ore';
+      }
+      entities.push(this.createBlock(resolvedKind, col, row, depthAt(row), biomeIndex));
     };
 
     if (choice === 0) {

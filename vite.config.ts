@@ -6,6 +6,7 @@ const PORTAL_SDK_SCRIPTS: Record<string, string> = {
   gamedistribution: '<script src="https://html5.api.gamedistribution.com/main.min.js"></script>',
   yandex: '<script src="https://yandex.ru/games/sdk/v2"></script>',
   standalone: '',
+  android: '',
   mock: '',
 };
 
